@@ -400,6 +400,10 @@ async fn handle_mux_stream(
                 }
             };
 
+            // Registered before connecting to the service: a policy change
+            // while that takes (up to 5 s) must close this tunnel too.
+            let served = state.serve_tunnel(&service_name, who);
+
             // Connect to local service
             let backend = match connect_local_service(&service_name, &state).await {
                 Ok(s) => s,
@@ -408,6 +412,12 @@ async fn handle_mux_stream(
                     bail!("{err_msg}");
                 }
             };
+
+            if served.is_refused() {
+                let why = format!("the policy no longer lets this caller reach '{service_name}'");
+                send_tunnel_error(&mut stream, &why).await;
+                bail!("{why}");
+            }
 
             // Signal success
             stream
@@ -419,7 +429,6 @@ async fn handle_mux_stream(
 
             // Proxy the yamux stream to the local service, until it ends
             // or the policies stop allowing it.
-            let served = state.serve_tunnel(&service_name, who);
             tokio::select! {
                 biased;
                 () = served.refused() => bail!("tunnel to '{service_name}' closed: the policy no longer allows it"),

@@ -1197,6 +1197,7 @@ fn persist_to_file(state: &Arc<SharedState>, dc: &crate::config::DynamicConfig) 
                 );
                 let merged = crate::config::DynamicConfig { signature: None, signed_at: None, ..merged };
                 cfg.dynamic_config = merged;
+                cfg.edited_from = Some(dc.version);
                 match cfg.save(path) {
                     Ok(()) => {
                         *known = Some(new);
@@ -1226,6 +1227,8 @@ fn write_config_file(
     new: String,
 ) {
     cfg.dynamic_config = dc.clone();
+    // The cluster's config: any CLI change made in the file was taken, or set aside.
+    cfg.edited_from = None;
     match cfg.save(path) {
         Ok(()) => {
             *known = Some(new);

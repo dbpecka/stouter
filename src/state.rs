@@ -536,6 +536,9 @@ pub struct SharedState {
     /// would otherwise replace it, and the change be lost without a word
     /// (see `gossip::carry_own_change`).
     pub(crate) own_change: Mutex<Option<OwnChange>>,
+    /// The address of the node that last renewed this node's certificate
+    /// (see `renew::ask_for_cert`): asked first next time.
+    pub(crate) last_issuer: Mutex<Option<String>>,
     /// The config version last warned about for a signer whose certificate
     /// expired (see `renew::warn_if_config_signer_expired`).
     pub(crate) warned_expired_signer: Mutex<Option<u64>>,
@@ -588,6 +591,11 @@ impl ServedTunnel {
     /// Completes when the policies no longer allow the tunnel.
     pub async fn refused(&self) {
         self.close.cancelled().await
+    }
+
+    /// Whether the policies no longer allow the tunnel.
+    pub fn is_refused(&self) -> bool {
+        self.close.is_cancelled()
     }
 }
 
@@ -685,6 +693,7 @@ impl SharedState {
             edited_offline: std::sync::atomic::AtomicBool::new(false),
             synced: std::sync::atomic::AtomicBool::new(false),
             own_change: Mutex::new(None),
+            last_issuer: Mutex::new(None),
             delta_peers: Mutex::new(HashMap::new()),
             own_beat: Mutex::new(None),
             leaving: std::sync::atomic::AtomicBool::new(false),
@@ -837,8 +846,14 @@ impl SharedState {
     pub fn serve_tunnel(self: &Arc<Self>, service: &str, caller: Option<String>) -> ServedTunnel {
         let id = self.next_served.fetch_add(1, Ordering::Relaxed);
         let close = CancellationToken::new();
-        let entry = ServedEntry { service: service.to_string(), caller, close: close.clone() };
+        let entry = ServedEntry { service: service.to_string(), caller: caller.clone(), close: close.clone() };
         self.served_tunnels.lock().unwrap().insert(id, entry);
+        // A policy change that came between the caller's authorization and
+        // this registration saw no tunnel to close: checked here again,
+        // after registering, so that one of the two always sees the other.
+        if !crate::authz::still_allowed(self, service, caller.as_deref()) {
+            close.cancel();
+        }
         ServedTunnel { state: Arc::clone(self), id, close }
     }
 

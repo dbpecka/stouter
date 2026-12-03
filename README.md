@@ -170,7 +170,10 @@ stouter config rollback --to 12
 certificate (the CLI on its host). It replaces the cluster's dynamic config
 with the file's, so it
 refuses a file older than the cluster's config: pushing it would undo the
-changes made since. Run `config pull` (if the file's services or routes
+changes made since. CLI commands that change the file (with no daemon
+running, or `--file-only`) raise its version, so the file notes the
+version the first of them was made on (`editedFrom`, cleared by a pull or
+push), and that is what push compares. Run `config pull` (if the file's services or routes
 differ, it first keeps a copy as `.bak`, or `.bak.2` and so on, never over an
 earlier one), redo the edit, and push; or pass `--force`
 to replace the cluster's config anyway. After a push the file holds the version
@@ -346,7 +349,8 @@ good within weeks even if nobody revokes it.
 
 - The CA node (its `tlsDir` holds `ca.key`) issues its own new certificate,
   in memory as always (a new one is issued at each start too).
-- Any other node makes a new key and asks a node holding the CA's key for a
+- Any other node makes a new key and asks its peers (the one that renewed
+  it last first) until a node holding the CA's key gives it a
   certificate on it, over a connection made with its current certificate:
   the new one is for whoever that certificate names, so a node can only
   renew its own, and a revoked certificate can't connect to ask. The new
@@ -358,12 +362,13 @@ good within weeks even if nobody revokes it.
   once. A NAT'd node's beats signed with an expired certificate's key keep
   it alive no longer.
 - A certificate copied into a node's `tlsDir` by hand (after `stouter cert
-  issue`) is taken up the same way, without a restart, if it lasts longer
-  than the one in use.
+  issue`) is taken up the same way, without a restart, if it was issued
+  after the one in use (however long it lasts), or the one in use is
+  revoked or expired.
 - `stouter status` shows when the daemon's certificate expires.
 - Renew in time: an expired certificate can't connect to ask for another,
-  and peers refuse it. A node that can't reach a CA node keeps trying, with
-  warnings as expiry nears; one whose certificate expired logs an error and
+  and peers refuse it. A node that can't reach a CA node keeps trying (each
+  minute, or a tenth of the lifetime if less), with warnings as expiry nears; one whose certificate expired logs an error and
   needs one issued and copied in by hand. Keep the CA node reachable, or
   put `ca.key` on more than one node.
 - With every node on this version, shorten `certLifetime`; an older node

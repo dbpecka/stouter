@@ -182,6 +182,10 @@ pub async fn handle_tunnel(
         }
     };
 
+    // Registered before connecting to the service: a policy change while
+    // that takes (up to 5 s) must close this tunnel too.
+    let served = state.serve_tunnel(&service_name, who);
+
     // --- Locate service and connect ---
     let backend = match connect_local_service(&service_name, &state).await {
         Ok(s) => s,
@@ -191,6 +195,12 @@ pub async fn handle_tunnel(
         }
     };
 
+    if served.is_refused() {
+        let why = format!("the policy no longer lets this caller reach '{service_name}'");
+        send_tunnel_error(&mut client, &why).await;
+        bail!("{why}");
+    }
+
     // --- Success: signal readiness and start transparent proxy ---
     client
         .write_all(&[0x00])
@@ -198,7 +208,6 @@ pub async fn handle_tunnel(
         .context("write tunnel success byte")?;
 
     // Until it ends, or the policies stop allowing it.
-    let served = state.serve_tunnel(&service_name, who);
     tokio::select! {
         biased;
         () = served.refused() => bail!("tunnel to '{service_name}' closed: the policy no longer allows it"),
@@ -320,5 +329,70 @@ mod tests {
         assert!(err.contains("didn't accept"), "{err}");
         assert!(started.elapsed() < LOCAL_CONNECT_TIMEOUT + std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         drop((listener, held));
+    }
+
+    /// A policy change landing while a tunnel is being set up (authorized,
+    /// still connecting to the service, up to 5 s) reaches it too: it used
+    /// to be registered for closing only after the connect, so the denied
+    /// caller kept it for good.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deny_during_tunnel_setup_closes_the_tunnel() {
+        use crate::state::test_support::{mesh_pair, tls_state_with};
+        let dir = std::env::temp_dir().join(format!("stouter_policy_race_{}_{}", std::process::id(), rand::random::<u64>()));
+        // A service slow to take connections: its accept queue is full.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut queued = Vec::new();
+        for _ in 0..4 {
+            if let Ok(Ok(c)) = tokio::time::timeout(std::time::Duration::from_millis(200), TcpStream::connect(("127.0.0.1", port))).await {
+                queued.push(c);
+            }
+        }
+        let service = |policies: serde_json::Value| -> crate::config::DynamicConfig {
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "serviceGroups": [{"name": "g", "services": [{"name": "api", "nodeId": "n", "nodePort": port}]}],
+                "policies": policies,
+            }))
+            .unwrap()
+        };
+        let node = tls_state_with(&dir, crate::config::Config { node_id: "n".into(), dynamic_config: service(serde_json::json!([])), ..Default::default() }, String::new());
+        let sub = crate::state::test_support::tls_state(&dir, "sub");
+        let (mut client, server) = mesh_pair(&sub, &node).await;
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let tunnel = tokio::spawn(handle_tunnel(server, "n".into(), "api".into(), now_ms, None, false, node.clone()));
+        // Authorized, now connecting to the service...
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // ...when the policy stops allowing "sub".
+        node.index_config(&service(serde_json::json!([{"service": "api", "allow": ["someone-else"]}])));
+        assert!(!crate::authz::may_reach(&node, "api", "sub"));
+        // The service catches up and echoes what it gets.
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tcp.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let mut status = [0u8; 1];
+        let echoed = async {
+            client.read_exact(&mut status).await?;
+            if status != [0x00] {
+                return std::io::Result::Ok(false);
+            }
+            client.write_all(b"after the deny").await?;
+            client.flush().await?;
+            let mut back = [0u8; 14];
+            client.read_exact(&mut back).await?;
+            Ok(&back == b"after the deny")
+        };
+        let reached = matches!(tokio::time::timeout(std::time::Duration::from_secs(8), echoed).await, Ok(Ok(true)));
+        drop((queued, client));
+        tunnel.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!reached, "a caller denied while its tunnel was being set up still reaches the service");
     }
 }

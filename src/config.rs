@@ -1321,6 +1321,13 @@ pub struct Config {
     /// the daemon warns of them, and `stouter check` fails on them.
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_json::Value>,
+    /// The version of the cluster's config the changes CLI commands made in
+    /// this file were made on (each raises the file's version), set by the
+    /// first of them and cleared when the file next holds the cluster's
+    /// config. `config push` refuses a file whose cluster has moved past
+    /// it: its version alone can't say, being raised by those changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_from: Option<u64>,
     /// The directory of the file this config was loaded from, which a
     /// relative `tlsDir` is taken from (see [`Config::tls_path`]). Not a
     /// setting: never written.
@@ -1401,6 +1408,7 @@ impl Default for Config {
             http_listen: None,
             require_signed_config: false,
             unknown: BTreeMap::new(),
+            edited_from: None,
             file_dir: None,
         }
     }

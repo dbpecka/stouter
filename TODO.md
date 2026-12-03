@@ -646,46 +646,52 @@ failing test or script, and every repro was run again here. Numbered on.
 
 ## Medium
 
-- [ ] **96. `service add --remote` signs instance fields a lying daemon put around the signature.**
+- [x] **96. `service add --remote` signs instance fields a lying daemon put around the signature.**
   #87 reads the existing instance from the daemon's unverified status
   (`fetch_remote_dynamic_config`) and pushes the whole `Service` to be
   signed on the verified config. A compromised node can add a domain or
   `localPort` to an instance; an admin's harmless `--weight` through it signs
   them cluster-wide. Fix: build the instance from the verified config (or an
   admin op that carries only the flags given).
-- [ ] **97. `config push` undoes a concurrent cluster change when a CLI edit raised the file's version.**
+  Fixed: `service add --remote` reads the instance it keeps fields of from the verified config (`fetch_trusted_config`), as an admin signed it. A test: a daemon that adds a domain and localPort around the signature gets neither signed.
+- [x] **97. `config push` undoes a concurrent cluster change when a CLI edit raised the file's version.**
   `stale_push` refuses only a cluster version above the file's, and the push
   sends `base_version = reported.version`. A file pulled at v2, edited by the
   CLI to v3, pushed after another admin made v3: pushed as v4, the other
   change gone, exit 0. Fix: keep the version a file's edits are based on and
   refuse (or Conflict) when the cluster's config differs from it.
-- [ ] **98. A policy deny that lands while a tunnel is being set up never closes it.**
+  Fixed: a file records the version the first CLI change made in it was made on (`editedFrom`; cleared by pull, push and the daemon writing the cluster's config), and push refuses when the cluster is past that. A unit test, and the reviewer's live script: the push is refused and the other admin's service kept.
+- [x] **98. A policy deny that lands while a tunnel is being set up never closes it.**
   #85's `close_refused_tunnels` sees only registered tunnels; a tunnel is
   registered after authorization, the local connect (up to 5 s) and the
   success byte (node/tunnel.rs, mux.rs). Nothing checks again at
   registration. A test: denied mid-setup, the tunnel still reaches the
   service (4 of 4 runs). Fix: register before authorizing, or check the
   policy again once registered.
-- [ ] **99. `keep_pushed` writes another cluster's config into a CLI file without `tlsDir`** (`service move`).
+  Fixed: a tunnel is registered for closing right after it is authorized (before connecting to the service), the policy is checked again once it is registered, and a tunnel refused meanwhile gets an error instead of the success byte (plain and mux). The reviewer's test passes.
+- [x] **99. `keep_pushed` writes another cluster's config into a CLI file without `tlsDir`** (`service move`).
   The same-cluster check runs only for files with a `tlsDir`; an admin
   workstation config uses `--cert-dir`. After a move between clusters that
   share a CA and admin, the source cluster's file holds the destination's
   config, and every later change to the source is refused as older. Fix: don't
   update the file for the other cluster in `service move`, or check the
   cluster another way without a `tlsDir`.
-- [ ] **100. Renewal asks only 5 random peers, so the CA node may never be asked.**
+  Fixed: `service move` keeps neither cluster's config in the CLI's file (a move changes no revocations, which is what keeping is for). Not covered by a test: `service move` runs inline in `main`.
+- [x] **100. Renewal asks only 5 random peers, so the CA node may never be asked.**
   `renew.rs` asks `MAX_ASKED` = 5 shuffled peers; nodes don't know which one
   holds `ca.key`; a failed attempt waits a full check interval. With a 12-24h
   `certLifetime` and a dozen or more nodes, a node can miss the CA on every
   attempt and cut itself off. A test: the CA node wasn't asked in 10 of 20
   attempts (12 nodes). Fix: gossip which nodes issue (or remember the last
   issuer) and ask them first; retry a failure on a short backoff.
-- [ ] **101. A replacement certificate copied into `tlsDir` is ignored if it expires earlier than the one in use.**
+  Fixed: every peer is asked (up to 64), the node that renewed it last first; a failed renewal is tried again within a minute. The reviewer's test: the CA node is reached in every attempt.
+- [x] **101. A replacement certificate copied into `tlsDir` is ignored if it expires earlier than the one in use.**
   `take_up_copied_cert` switches only to a later `not_after`. The README's
   leaked-key recovery (revoke, issue, copy in) fails silently when the new
   certificate has a shorter `certLifetime`: the node keeps its revoked one
   until restarted. Fix: take any valid certificate that differs, tell old
   from new by `not_before`, always leave a revoked one, warn when skipping.
+  Fixed: a copied-in certificate is taken if it was issued after the one in use (by `not_before`), however long it lasts, or if the one in use is revoked or expired; it must pass `check_identity` (the cluster's CA, not revoked, its key). The reviewer's test passes.
 - [ ] **102. Every sync and sync reply deep-clones and hashes the whole config, even when it isn't sent.**
   `build_compact_sync` / `build_sync_reply` clone a config of up to 2 MiB
   under its read lock, then serialize it to hash it 1-3 times. Release: 9 ms

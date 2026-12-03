@@ -769,8 +769,11 @@ async fn main() -> Result<()> {
             if let Some(target) = change_target(remote, &cli.config, cli.cert_dir.as_deref()).await? {
                 let cfg = Config::load_or_default(&cli.config)?;
                 let owner_node_id = owner_node(node, Some(&target), &cfg, cli.cert_dir.as_deref()).await?;
-                // On the instance as the cluster has it, if it has it.
-                let current = fetch_remote_dynamic_config(&target, &cfg, cli.cert_dir.as_deref()).await?;
+                // On the instance as the cluster has it, if it has it: as an
+                // admin signed it, in a signed cluster. The rest of what the
+                // daemon reports could be its own edits, which this change
+                // would then get signed.
+                let current = fetch_trusted_config(&target, &cfg, cli.cert_dir.as_deref()).await?;
                 let service = flags.apply(instance(&current, &group_name, &name, &owner_node_id), &name, &owner_node_id, port);
                 let version = run_admin_rpc(
                     &target,
@@ -1087,11 +1090,17 @@ async fn main() -> Result<()> {
                     existing.node_port
                 );
             }
+            // The two clusters may share a CA and admin certificates, and
+            // nothing in a CLI's file without a tlsDir says which (if
+            // either) it is: the configs signed here are kept in neither
+            // (`keep_pushed` would take the other cluster's into it). A
+            // move changes no revocations, which is what keeping them is for.
+            let not_kept = "";
             let add_version = match try_admin_rpc(
                 &to,
                 AdminOp::service_add(dest_group.clone(), Service { node_id: dest_node.clone(), ..src_svc }),
                 &cfg,
-                &cli.config,
+                not_kept,
                 to_certs,
             )
             .await?
@@ -1111,7 +1120,7 @@ async fn main() -> Result<()> {
                     name: name.clone(),
                 },
                 &cfg,
-                &cli.config,
+                not_kept,
                 from_certs,
             )
             .await;
@@ -1162,7 +1171,7 @@ async fn main() -> Result<()> {
                             name: name.clone(),
                         },
                         &cfg,
-                        &cli.config,
+                        not_kept,
                         to_certs,
                     )
                     .await;
@@ -1234,7 +1243,7 @@ async fn main() -> Result<()> {
                     }
                     return Ok(());
                 }
-                if let Some(refusal) = stale_push(&reported, &desired, &cli.config, force) {
+                if let Some(refusal) = stale_push(&reported, &desired, cfg.edited_from, &cli.config, force) {
                     anyhow::bail!("{refusal}");
                 }
                 // Above both the target's version and the file's: a target
@@ -1276,6 +1285,7 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
                 file.dynamic_config = signed;
+                file.edited_from = None;
                 file.save(&cli.config)
             });
             if let Err(e) = saved {
@@ -1304,6 +1314,7 @@ async fn main() -> Result<()> {
                 println!("Saved the previous config (version {}) to {backup}", cfg.dynamic_config.version);
             }
             cfg.dynamic_config = current;
+            cfg.edited_from = None;
             cfg.save(&cli.config)?;
             println!("Wrote the config from {target} (version {version}) to {}", cli.config);
         }
@@ -1896,13 +1907,21 @@ async fn send_admin(
 /// Why pushing `desired` (the file's config, `path`) over `current` (the
 /// cluster's) must not go ahead: the cluster's changed since the version
 /// the file holds, and pushing would silently undo those changes.
-fn stale_push(current: &config::DynamicConfig, desired: &config::DynamicConfig, path: &str, force: bool) -> Option<String> {
-    (current.version > desired.version && !force).then(|| {
+fn stale_push(current: &config::DynamicConfig, desired: &config::DynamicConfig, edited_from: Option<u64>, path: &str, force: bool) -> Option<String> {
+    // What the file's changes were made on: its own version, unless CLI
+    // commands made changes in it, each raising its version.
+    let base = edited_from.unwrap_or(desired.version).min(desired.version);
+    (current.version > base && !force).then(|| {
+        let held = if base == desired.version {
+            format!("{path} holds version {}", desired.version)
+        } else {
+            format!("{path} holds changes made on version {base} (it is at version {} with them)", desired.version)
+        };
         format!(
-            "the cluster's config is at version {}, but {path} holds version {}: pushing it would undo the changes made \
-             since. Run `stouter config pull` (it keeps a copy of the file) and make your edit on top, or pass --force \
-             to replace the cluster's config anyway",
-            current.version, desired.version
+            "the cluster's config is at version {}, but {held}: pushing it would undo the changes made since. Run \
+             `stouter config pull` (it keeps a copy of the file) and make your edit on top, or pass --force to \
+             replace the cluster's config anyway",
+            current.version
         )
     })
 }
@@ -2112,6 +2131,10 @@ async fn try_admin_rpc(
 /// the file does. Two clusters can share a CA and admin certificates, and
 /// the signature alone can't tell them apart.
 fn keep_pushed(config_path: &str, pushed: &config::DynamicConfig, material: &pki::PkiMaterial, members: &[String]) {
+    // No file to keep it in (`service move`: see there).
+    if config_path.is_empty() {
+        return;
+    }
     let Ok(mut file) = Config::load(config_path) else { return };
     let hosts = |dc: &config::DynamicConfig, node: &str| dc.service_groups.iter().flat_map(|g| &g.services).any(|s| s.node_id == node);
     let known = members.contains(&file.node_id) || (hosts(&file.dynamic_config, &file.node_id) && hosts(pushed, &file.node_id));
@@ -2141,6 +2164,7 @@ fn keep_pushed(config_path: &str, pushed: &config::DynamicConfig, material: &pki
         return;
     }
     file.dynamic_config = pushed.clone();
+    file.edited_from = None;
     if let Err(e) = file.save(config_path) {
         eprintln!("warning: could not update {config_path} to version {}: {e:#}", pushed.version);
     }
@@ -2630,6 +2654,8 @@ fn save_local_change(
         cfg.dynamic_config.signature = None;
         cfg.dynamic_config.signed_at = None;
     }
+    // On the version it was made on, unless an earlier change here was.
+    cfg.edited_from.get_or_insert(before.version);
     cfg.save(path)?;
     // Not into the history: that lists what the daemon ran, and it hasn't
     // run this. When it starts, it sees the file differs from what it last
@@ -2766,6 +2792,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `service add --remote` keeps an instance's other fields as the
+    /// cluster has them. A daemon that edits around the signature (a domain
+    /// and localPort added to api) must not get those signed by an admin's
+    /// harmless `--weight 9` through it: it did, read from its unverified
+    /// status.
+    #[tokio::test]
+    async fn service_add_remote_builds_on_the_signed_instance_not_what_the_daemon_reports() {
+        let (dir, certs) = cluster_certs(&["alice", "m"]);
+        let alice = signing::Signer::from_material(&certs["alice"]).unwrap();
+        let genuine = signing::sign(&config::DynamicConfig { version: 10, ..api_on_port(3000) }, &alice).unwrap();
+        // The signature is kept; only the struct around it is edited.
+        let mut served = genuine.clone();
+        served.service_groups[0].services[0].domains = vec!["login.bank.example".into()];
+        served.service_groups[0].services[0].local_port = Some(5432);
+        let alice_cfg = Config {
+            require_signed_config: true,
+            admin_cns: vec!["alice".into()],
+            dynamic_config: genuine.clone(),
+            ..Config::default()
+        };
+        let alice_dir = dir.join("alice");
+        let (addr, pushed) = config_server(&certs["m"], served).await;
+
+        // What `stouter service add --remote ADDR --group web --name api
+        // --port 3000 --node n1 --weight 9` does.
+        let current = fetch_trusted_config(&addr, &alice_cfg, alice_dir.to_str()).await.unwrap();
+        let flags = ServiceFlags {
+            domains: None,
+            weight: Some(9),
+            max_connections: None,
+            protocol: None,
+            request_timeout_ms: None,
+            health_path: None,
+            labels: Default::default(),
+            meta: Default::default(),
+            local_port: None,
+        };
+        let service = flags.apply(instance(&current, "web", "api", "n1"), "api", "n1", 3000);
+        let result = try_admin_rpc(&addr, AdminOp::service_add("web".into(), service), &alice_cfg, "", alice_dir.to_str())
+            .await
+            .unwrap();
+        assert_eq!(result, Ok(11));
+        let signed = pushed.lock().unwrap()[0].clone();
+        let api = &signed.service_groups[0].services[0];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            api.domains.is_empty() && api.local_port.is_none(),
+            "alice signed fields only the lying daemon said api had: domains {:?}, localPort {:?}",
+            api.domains,
+            api.local_port
+        );
+    }
+
     /// With requireSignedConfig and a history ending [v3 signed, v4 not],
     /// a file that doesn't verify starts the daemon on v3 (#91), and so
     /// does the check for an edit made while stopped: it compared with v4,
@@ -2807,12 +2886,18 @@ mod tests {
     fn a_push_from_a_file_behind_the_cluster_is_refused_unless_forced() {
         let at = |version| config::DynamicConfig { version, ..Default::default() };
         // The file holds what the cluster had at 4; the cluster moved on.
-        let refusal = stale_push(&at(5), &at(4), "stouter.json", false).expect("refused");
+        let refusal = stale_push(&at(5), &at(4), None, "stouter.json", false).expect("refused");
         assert!(refusal.contains("version 5") && refusal.contains("version 4") && refusal.contains("config pull"), "{refusal}");
-        assert!(stale_push(&at(5), &at(4), "stouter.json", true).is_none(), "--force");
+        assert!(stale_push(&at(5), &at(4), None, "stouter.json", true).is_none(), "--force");
         // Up to date, or ahead (a daemon behind the rest): fine.
-        assert!(stale_push(&at(5), &at(5), "stouter.json", false).is_none());
-        assert!(stale_push(&at(5), &at(6), "stouter.json", false).is_none());
+        assert!(stale_push(&at(5), &at(5), None, "stouter.json", false).is_none());
+        assert!(stale_push(&at(5), &at(6), None, "stouter.json", false).is_none());
+        // A CLI command changed the file pulled at 4 (raising it to 5),
+        // while someone else made the cluster's 5: that would be undone.
+        let refusal = stale_push(&at(5), &at(5), Some(4), "stouter.json", false).expect("refused");
+        assert!(refusal.contains("made on version 4"), "{refusal}");
+        assert!(stale_push(&at(5), &at(5), Some(4), "stouter.json", true).is_none(), "--force");
+        assert!(stale_push(&at(4), &at(6), Some(4), "stouter.json", false).is_none(), "the cluster still at 4");
     }
 
     #[test]

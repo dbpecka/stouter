@@ -37,8 +37,15 @@ use crate::tls::MeshStream;
 /// One renewal per node per this long, at most, at the CA node.
 const MIN_RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Most nodes asked for a renewal in one attempt.
-const MAX_ASKED: usize = 5;
+/// Most nodes asked for a renewal in one attempt. Nodes don't know which
+/// of them holds the CA's key (usually one), so all are asked, up to this
+/// many: asking a few at random often missed it, and a node that missed it
+/// until its certificate expired was cut off.
+const MAX_ASKED: usize = 64;
+
+/// How soon a failed renewal is tried again (at most: a tenth of the
+/// certificate's lifetime, if less).
+const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
 
 /// Answer a node's `CertRequest`, at a node holding the CA's key.
 pub async fn handle_cert_request(mut stream: MeshStream, csr: String, state: Arc<SharedState>) {
@@ -80,6 +87,7 @@ pub async fn run_renewal_loop(state: Arc<SharedState>) {
     let mut failures: u32 = 0;
     loop {
         let wait = state.tls.as_ref().map_or(Duration::from_secs(3600), |tls| check_interval(&tls.own_cert()));
+        let wait = if failures > 0 { wait.min(RETRY_AFTER_FAILURE) } else { wait };
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = state.shutdown.cancelled() => return,
@@ -208,7 +216,9 @@ async fn ask_for_cert(state: &Arc<SharedState>, csr: &[u8]) -> Result<Certificat
     }
     use rand::seq::SliceRandom;
     peers.shuffle(&mut rand::rng());
-    peers.sort_by_key(|(live, _, _)| !live);
+    // The node that renewed it last time first, then live ones.
+    let last = state.last_issuer.lock().unwrap().clone();
+    peers.sort_by_key(|(live, addr, _)| (last.as_ref() != Some(addr), !live));
     let request = Message::CertRequest { csr: hex(csr) };
     let mut errors = Vec::new();
     for (_, addr, expect) in peers.into_iter().take(MAX_ASKED) {
@@ -219,7 +229,9 @@ async fn ask_for_cert(state: &Arc<SharedState>, csr: &[u8]) -> Result<Certificat
         };
         match tokio::time::timeout(Duration::from_secs(15), answer).await {
             Ok(Ok(Message::CertResponse { cert: Some(cert), .. })) => {
-                return unhex(&cert).map(CertificateDer::from).ok_or_else(|| anyhow!("{addr} sent a certificate that isn't hex"));
+                let cert = unhex(&cert).map(CertificateDer::from).ok_or_else(|| anyhow!("{addr} sent a certificate that isn't hex"))?;
+                *state.last_issuer.lock().unwrap() = Some(addr);
+                return Ok(cert);
             }
             Ok(Ok(Message::CertResponse { error, .. })) => {
                 errors.push(format!("{addr}: {}", error.unwrap_or_else(|| "no certificate".into())));
@@ -261,18 +273,24 @@ fn take_up_copied_cert(state: &SharedState) -> Result<()> {
     if on_disk == current {
         return Ok(());
     }
-    // Only a newer one: an older copy left behind isn't an upgrade.
-    let newer = match (crate::pki::validity(on_disk.as_ref()), crate::pki::validity(current.as_ref())) {
-        (Some((_, a)), Some((_, b))) => a > b,
+    // Only one issued later (an older copy left behind isn't an upgrade),
+    // however long it lasts: a replacement may well expire before the one
+    // it replaces (a shorter certLifetime). And any usable one in place of
+    // one that is revoked or expired.
+    let issued_later = match (crate::pki::validity(on_disk.as_ref()), crate::pki::validity(current.as_ref())) {
+        (Some((a, _)), Some((b, _))) => a > b,
         _ => false,
     };
-    if !newer {
+    let current_unusable = tls.own_cert_revoked() || crate::pki::validity(current.as_ref()).is_some_and(|(_, until)| until <= now_secs());
+    if !issued_later && !current_unusable {
         return Ok(());
     }
     let material = crate::pki::load_existing(&dir, &state.config.node_id)?;
     if crate::tls::cert_cn(&material.node_cert_der).as_deref() != Some(state.config.node_id.as_str()) {
         bail!("{dir}/node.crt isn't for '{}'", state.config.node_id);
     }
+    // From the cluster's CA, not revoked, its key the one beside it.
+    tls.check_identity(&material.node_cert_der, &material.node_key).with_context(|| format!("{dir}/node.crt"))?;
     switch_to(state, material.node_cert_der, &material.node_key)?;
     info!("now using the certificate copied into {dir}");
     Ok(())
@@ -307,7 +325,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::state::test_support::{mesh_pair, tls_state_with};
+    use crate::state::test_support::{mesh_pair, tls_state, tls_state_with};
 
     /// A CA node "ca" listening (it holds the CA's key, in `dir/ca`), and
     /// node "n1" with a certificate issued for `lifetime` (in `dir/n1`, no
@@ -412,5 +430,80 @@ mod tests {
         let ten_years = crate::pki::Issuer::load(dir.to_str().unwrap(), crate::pki::DEFAULT_CERT_LIFETIME).unwrap().unwrap();
         assert_eq!(check_interval(&ten_years.issue_new("n1").unwrap().0), Duration::from_secs(3600), "at most hourly");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A node renewing asks its peers for a certificate until one holding
+    /// the CA's key answers. It asked 5 at random: in a cluster of 12 (the
+    /// CA node and 11 others, all live), half the attempts never reached
+    /// the CA node, and with a short certLifetime the node could run out of
+    /// attempts and cut itself off. Now every attempt reaches it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renewal_reaches_the_ca_node_every_time() {
+        let dir = std::env::temp_dir().join(format!("stouter_review_renew_{}_{}", std::process::id(), rand::random::<u64>()));
+        let (ca_dir, n1_dir) = (dir.join("ca"), dir.join("n1"));
+        let ca = tls_state_with(&ca_dir, Config { node_id: "ca".into(), ..Config::default() }, String::new());
+        let _ = ca.issuer.set(crate::pki::Issuer::load(ca_dir.to_str().unwrap(), time::Duration::hours(1)).unwrap().unwrap());
+        crate::pki::issue_cert_to_dir_with(ca_dir.to_str().unwrap(), "n1", n1_dir.to_str().unwrap(), time::Duration::hours(1)).unwrap();
+        let mut servers = vec![ca.clone()];
+        for i in 0..11 {
+            servers.push(tls_state(&ca_dir, &format!("p{i}"))); // same CA, no issuer
+        }
+        let mut addrs = Vec::new();
+        for server in servers {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap().to_string());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, peer)) = listener.accept().await else { return };
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mesh) = server.tls_accept(tcp).await {
+                            crate::gossip::dispatch_connection(mesh, peer.to_string(), server).await;
+                        }
+                    });
+                }
+            });
+        }
+        let cfg = Config { node_id: "n1".into(), known_nodes: addrs, tls_dir: Some(n1_dir.to_str().unwrap().into()), ..Config::default() };
+        let n1 = tls_state_with(&n1_dir, cfg, String::new());
+        let (csr, _) = crate::pki::new_csr("n1").unwrap();
+        let mut never_asked = 0;
+        for _ in 0..20 {
+            match ask_for_cert(&n1, &csr).await {
+                Ok(_) => {}
+                // The CA node was asked, but had just renewed n1 (10 s limit).
+                Err(e) if format!("{e:#}").contains("renewed a moment ago") => {}
+                Err(_) => never_asked += 1,
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(never_asked, 0, "in {never_asked} of 20 renewal attempts the CA node was never asked");
+    }
+
+    /// README: a key leaked, so the node's certificate is revoked; issue it
+    /// a new one and copy it in, and it is taken up without a restart. Only
+    /// a certificate expiring later than the one in use was taken: with a
+    /// shorter certLifetime than the old one's (10 years by default, then
+    /// the README's `30d`) the replacement was ignored, and the node stayed
+    /// on its revoked certificate, refused by every peer, until restarted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_node_takes_up_a_replacement_copied_in() {
+        let dir = std::env::temp_dir().join(format!("stouter_review_copy_{}_{}", std::process::id(), rand::random::<u64>()));
+        let (ca_dir, n1_dir) = (dir.join("ca"), dir.join("n1"));
+        crate::pki::load_or_create(ca_dir.to_str().unwrap(), "ca").unwrap();
+        crate::pki::issue_cert_to_dir(ca_dir.to_str().unwrap(), "n1", n1_dir.to_str().unwrap()).unwrap(); // 10 years
+        let cfg = Config { node_id: "n1".into(), tls_dir: Some(n1_dir.to_str().unwrap().into()), ..Config::default() };
+        let n1 = tls_state_with(&n1_dir, cfg, String::new());
+        let tls = n1.tls.as_ref().unwrap();
+        let old = tls.own_cert();
+        tls.revocations().set(&crate::config::Revoked { nodes: vec![], certs: vec![crate::tls::fingerprint_hex(old.as_ref())] });
+        assert!(tls.own_cert_revoked());
+        // The replacement, from a CA node with certLifetime 30d.
+        crate::pki::issue_cert_to_dir_with(ca_dir.to_str().unwrap(), "n1", n1_dir.to_str().unwrap(), time::Duration::days(30)).unwrap();
+        let taken = take_up_copied_cert(&n1);
+        let still_revoked = tls.own_cert_revoked();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(taken.is_ok(), "{taken:?}");
+        assert!(!still_revoked, "the node kept its revoked certificate; the replacement copied in was ignored");
     }
 }
