@@ -337,11 +337,17 @@ async fn manage_proxies(
 
 /// Ids of the nodes hosting a service this daemon proxies (by name, as a
 /// proxy routes: see `proxy::service_backends`), other than itself.
-fn proxied_nodes(dc: &crate::config::DynamicConfig, config: &crate::config::Config) -> HashSet<String> {
+fn proxied_nodes(
+    dc: &crate::config::DynamicConfig,
+    config: &crate::config::Config,
+    may_reach: impl Fn(&str) -> bool,
+) -> HashSet<String> {
     let filter = config.subscribe_filter.as_ref().filter(|f| !f.is_empty());
     let services = || dc.service_groups.iter().flat_map(|g| g.services.iter().map(move |s| (g, s)));
     let names: HashSet<&str> = services()
         .filter(|(g, s)| filter.is_none_or(|f| f.allows(&g.name, &s.name)))
+        // Not one its policy keeps this node from: there is no proxy for it.
+        .filter(|(_, s)| may_reach(&s.name))
         .map(|(_, s)| s.name.as_str())
         .collect();
     services()
@@ -377,7 +383,9 @@ fn nodes_to_unpool(
 /// get warm connections and mux sessions, so a subscriber's idle
 /// connections grow with what it proxies, not with the cluster.
 async fn tunnel_addrs(state: &SharedState) -> HashSet<String> {
-    let wanted = proxied_nodes(&state.config_now.load(), &state.config);
+    let wanted = proxied_nodes(&state.config_now.load(), &state.config, |service| {
+        crate::authz::may_reach(state, service, &state.config.node_id)
+    });
     let known = state.known_nodes.load();
     wanted
         .iter()
@@ -582,7 +590,7 @@ mod tests {
     fn warm_connections_go_only_to_nodes_hosting_proxied_services() {
         let all = Config { node_id: "me".into(), ..Config::default() };
         // No filter: every service's nodes, but never ourselves.
-        assert_eq!(sorted(proxied_nodes(&dc(), &all)), ["a", "b", "c", "d", "e"]);
+        assert_eq!(sorted(proxied_nodes(&dc(), &all, |_| true)), ["a", "b", "c", "d", "e"]);
 
         // A filter limits them to what it lets through; a proxy routes by
         // service name, so that's "api" in any group (e is in "batch").
@@ -590,13 +598,17 @@ mod tests {
             subscribe_filter: Some(SubscribeFilter { services: vec!["api".into()], ..Default::default() }),
             ..all.clone()
         };
-        assert_eq!(sorted(proxied_nodes(&dc(), &filtered)), ["a", "b", "e"]);
+        assert_eq!(sorted(proxied_nodes(&dc(), &filtered, |_| true)), ["a", "b", "e"]);
 
         let by_group = Config {
             subscribe_filter: Some(SubscribeFilter { service_groups: vec!["batch".into()], ..Default::default() }),
-            ..all
+            ..all.clone()
         };
-        assert_eq!(sorted(proxied_nodes(&dc(), &by_group)), ["a", "b", "d", "e"]);
+        assert_eq!(sorted(proxied_nodes(&dc(), &by_group, |_| true)), ["a", "b", "d", "e"]);
+
+        // Nor to nodes hosting only services its policy keeps this node
+        // from (c hosts only "ui"): it has no proxy for them.
+        assert_eq!(sorted(proxied_nodes(&dc(), &all, |service| service != "ui")), ["a", "b", "d", "e"]);
     }
     #[test]
     fn keep_alives_are_closed_to_nodes_that_left_or_now_go_another_way() {

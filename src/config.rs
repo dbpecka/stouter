@@ -334,6 +334,14 @@ impl Revoked {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.certs.is_empty()
     }
+
+    /// Whether `certs` lists the certificate fingerprint `fingerprint`
+    /// (lowercase hex, as [`normalize_fingerprint`] gives it), however the
+    /// entry is written: with colons or in uppercase it is revoked all the
+    /// same (see `tls::Revocations::set`).
+    pub fn lists_cert(&self, fingerprint: &str) -> bool {
+        self.certs.iter().any(|c| c == fingerprint || normalize_fingerprint(c).is_ok_and(|c| c == fingerprint))
+    }
 }
 
 /// `text` as a certificate fingerprint: 64 hex digits, any case, with or
@@ -959,7 +967,7 @@ impl DynamicConfig {
             }
         }
         for cert in certs {
-            if !self.revoked.certs.contains(&cert) {
+            if !self.revoked.lists_cert(&cert) {
                 self.revoked.certs.push(cert);
                 added = true;
             }
@@ -978,7 +986,7 @@ impl DynamicConfig {
         let certs = certs.iter().map(|c| normalize_fingerprint(c)).collect::<std::result::Result<Vec<_>, _>>().map_err(MutateErr::Invalid)?;
         let before = self.revoked.clone();
         self.revoked.nodes.retain(|n| !nodes.contains(n));
-        self.revoked.certs.retain(|c| !certs.contains(c));
+        self.revoked.certs.retain(|c| !certs.iter().any(|lifted| normalize_fingerprint(c).as_ref().unwrap_or(c) == lifted));
         if self.revoked == before {
             return Err(MutateErr::Invalid("not revoked".into()));
         }
@@ -3168,5 +3176,27 @@ mod tests {
 
         let cfg = Config { reverse_pool_size: Some(5000), ..named() };
         assert!(cfg.validate().unwrap_err().to_string().contains("reversePoolSize"));
+    }
+}
+
+/// Certificate fingerprints in `revoked.certs` count however they are
+/// written (with colons, in uppercase), as `tls::Revocations::set` takes
+/// them.
+#[cfg(test)]
+mod fingerprint_spelling {
+    use super::*;
+
+    /// A fingerprint in `revoked.certs` written with colons or uppercase (a
+    /// hand edit, or a config from an older version) can be lifted with
+    /// `cert unrevoke`, however it is given; it was "not revoked".
+    #[test]
+    fn unrevoke_lifts_a_fingerprint_however_it_is_written() {
+        let lower = "ab".repeat(32);
+        let colons = vec!["AB"; 32].join(":");
+        let mut dc = DynamicConfig { version: 1, ..Default::default() };
+        dc.revoked.certs.push(colons.clone());
+        let result = dc.unrevoke(&[], std::slice::from_ref(&colons));
+        assert!(result.is_ok(), "unrevoke {colons}: {result:?}");
+        assert!(dc.unrevoke(&[], &[lower]).is_err() || dc.revoked.certs.is_empty());
     }
 }

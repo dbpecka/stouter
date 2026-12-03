@@ -428,6 +428,9 @@ pub struct SharedState {
     /// for what serves traffic (the HTTP listener), status and metrics, so
     /// they never wait behind a change being written to a slow disk.
     pub config_now: ArcSwap<DynamicConfig>,
+    /// `config_now` with its content hash (as sync digests carry it),
+    /// computed once per change rather than for every sync.
+    pub(crate) config_hashed: ArcSwap<(Arc<DynamicConfig>, u64)>,
     /// The dynamic config (as JSON) that the config file holds as far as
     /// this daemon knows: what it last wrote there or took from there. The
     /// file saying something else means an edit nobody applied, which a
@@ -436,6 +439,10 @@ pub struct SharedState {
     pub known_nodes: ArcSwap<HashMap<String, NodeInfo>>,
     known_nodes_write: tokio::sync::Mutex<()>,
     pub service_index: ArcSwap<HashMap<(String, String), Service>>,
+    /// The same instances by service name: (node id, instance), so that
+    /// finding a service's backends, per request, looks at its own
+    /// instances only, not at every one in the cluster.
+    pub instances_by_service: ArcSwap<HashMap<String, Vec<(String, Service)>>>,
     /// Routes per service name, in evaluation order. Rebuilt with
     /// `service_index` so request handling never takes the config lock.
     pub routes: ArcSwap<HashMap<String, Vec<Route>>>,
@@ -646,10 +653,12 @@ impl SharedState {
         Arc::new(Self {
             config: Arc::new(config),
             file_config: Mutex::new(serde_json::to_string(&dynamic_config).ok()),
-            config_now: ArcSwap::from_pointee(dynamic_config.clone()),
+            config_now: ArcSwap::new(Arc::new(dynamic_config.clone())),
+            config_hashed: ArcSwap::from_pointee((Arc::new(dynamic_config.clone()), crate::gossip::config_hash(&dynamic_config))),
             dynamic_config: Arc::new(RwLock::new(dynamic_config)),
             known_nodes: ArcSwap::from_pointee(HashMap::new()),
             known_nodes_write: tokio::sync::Mutex::new(()),
+            instances_by_service: ArcSwap::from_pointee(by_service(&service_index)),
             service_index: ArcSwap::from_pointee(service_index),
             routes: ArcSwap::from_pointee(routes),
             local_health: ArcSwap::from_pointee(ServiceHealth::default()),
@@ -831,11 +840,15 @@ impl SharedState {
     /// interrupt a change between taking a config and indexing it (a sync
     /// cut off by its timeout used to leave the index on the old config).
     pub fn index_config(&self, dc: &DynamicConfig) {
-        self.config_now.store(Arc::new(dc.clone()));
+        let now = Arc::new(dc.clone());
+        self.config_now.store(now.clone());
+        self.config_hashed.store(Arc::new((now, crate::gossip::config_hash(dc))));
         // The policies before the services: a service and its policy
         // arriving together, the service is never reachable without it.
         self.policies.store(Arc::new(crate::authz::build(dc)));
-        self.service_index.store(Arc::new(build_service_index(dc)));
+        let index = build_service_index(dc);
+        self.instances_by_service.store(Arc::new(by_service(&index)));
+        self.service_index.store(Arc::new(index));
         self.routes.store(Arc::new(build_route_index(dc)));
         self.apply_revocations(dc);
         self.close_refused_tunnels();
@@ -1172,6 +1185,15 @@ impl SharedState {
         self.known_nodes.store(Arc::new(map));
         result
     }
+}
+
+/// `index`'s instances by service name, as (node id, instance).
+fn by_service(index: &HashMap<(String, String), Service>) -> HashMap<String, Vec<(String, Service)>> {
+    let mut by_service: HashMap<String, Vec<(String, Service)>> = HashMap::new();
+    for ((node_id, name), svc) in index {
+        by_service.entry(name.clone()).or_default().push((node_id.clone(), svc.clone()));
+    }
+    by_service
 }
 
 fn build_service_index(dc: &DynamicConfig) -> HashMap<(String, String), Service> {

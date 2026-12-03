@@ -182,8 +182,9 @@ pushed, so the next edit starts from it.
 #### Config history
 
 Each daemon records every version of the dynamic config it takes, in
-`<config>.history` beside its config file (a CLI changing the file with no
-daemon running records too), keeping the last 50:
+`<config>.history` beside its config file, keeping the last 50. A change a
+CLI makes in the file with no daemon running is recorded once the daemon
+takes it (so `config rollback --to` can't reach it before then):
 
 ```sh
 stouter config history                        # newest first: version, when, by whom, signed by, what changed
@@ -485,7 +486,9 @@ docker run -d --name stouter --network host \
 
 On `SIGTERM` (what `docker stop` sends) or `SIGINT`, stouter broadcasts
 `NodeLeave`, stops accepting, refuses new tunnels (subscribers retry another
-node) and waits up to 30s for in-flight tunnels and requests to finish. Idle
+node) and waits for in-flight tunnels and requests to finish, all within
+27s (so within `docker stop -t 30`; telling peers it left happens
+meanwhile). Idle
 pooled connections and mux sessions don't count, so an idle daemon exits at
 once. A second signal during the drain exits at once (status 1). If one of
 the daemon's background loops (gossip, the config poll, health checks, and
@@ -1021,7 +1024,7 @@ All async tasks share a single `Arc<State>` that contains:
 | `tunnel_pool` | Pre-warmed TCP connections keyed by address |
 | `mux_pool` | Yamux sessions keyed by address |
 
-`StreamPool<T>` is a generic pooling primitive backed by a `VecDeque` with async `notify` for waiters. `InFlightTracker` counts active connections and signals a drain channel on zero for graceful shutdown. Subscribers close their idle HTTP keep-alive connections to a node that leaves, and to NAT'd nodes reached through a relay that leaves, so neither waits out the 30-second drain for connections nobody is using. They do the same for a NAT'd node whose tunnels move to another of its relays (the one before stopped answering, say): a request sent on a pooled connection through a relay that vanished would otherwise wait for TCP to give up.
+`StreamPool<T>` is a generic pooling primitive backed by a `VecDeque` with async `notify` for waiters. `InFlightTracker` counts active connections and signals a drain channel on zero for graceful shutdown. Subscribers close their idle HTTP keep-alive connections to a node that leaves, and to NAT'd nodes reached through a relay that leaves, so neither waits out the drain for connections nobody is using. They do the same for a NAT'd node whose tunnels move to another of its relays (the one before stopped answering, say): a request sent on a pooled connection through a relay that vanished would otherwise wait for TCP to give up.
 
 ### Subscribe REST API
 

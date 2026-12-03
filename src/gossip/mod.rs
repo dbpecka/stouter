@@ -599,6 +599,12 @@ pub async fn run_config_poll_loop(state: Arc<SharedState>) {
     let mut warned_problem: Option<String> = None;
     // Why the file last couldn't be read.
     let mut warned_unreadable: Option<String> = None;
+    // The file's text and the config in force (version, hash) as of the
+    // last pass: with neither changed since, a pass would do just what that
+    // one did, so it is skipped. Above all, a signed file isn't verified
+    // again every 10 s under the config's write lock, holding up every
+    // reader (each sync, status, admin request) behind it.
+    let mut last_pass: Option<(String, u64, u64)> = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -613,6 +619,15 @@ pub async fn run_config_poll_loop(state: Arc<SharedState>) {
                 continue;
             }
             state.edited_offline.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        if let Ok(text) = blocking(|| std::fs::read_to_string(&state.config_path)) {
+            let in_force = state.config_hashed.load();
+            let pass = (text, in_force.0.version, in_force.1);
+            if last_pass.as_ref() == Some(&pass) {
+                continue;
+            }
+            last_pass = Some(pass);
         }
 
         // Read the file under the lock every persist also holds, so the file
@@ -1047,10 +1062,10 @@ pub(crate) async fn broadcast_sync(state: &Arc<SharedState>) {
         (build_compact_sync(state, false, false).await, build_compact_sync(state, false, true).await);
     let peers = peer_addrs(state).await;
     let delta_peers = state.delta_peers.lock().unwrap().clone();
-    let config = state.dynamic_config.read().await.clone();
+    let current = state.config_hashed.load_full();
     futures::future::join_all(peers.iter().map(|addr| {
         let msg = match delta_peers.get(addr) {
-            Some(peer) if config_newer_than(&config, *peer) => &compact_with_config,
+            Some(peer) if config_newer_than(current.0.version, current.1, *peer) => &compact_with_config,
             Some(_) => &compact,
             None => &full,
         };
@@ -1680,7 +1695,7 @@ fn revocation_lifted_by(state: &SharedState, incoming: &crate::config::DynamicCo
     };
     tls.revocations().is_revoked(Some(&cn), &fingerprint)
         && !incoming.revoked.nodes.contains(&cn)
-        && !incoming.revoked.certs.contains(&fingerprint_hex)
+        && !incoming.revoked.lists_cert(&fingerprint_hex)
 }
 
 /// How often one peer is asked for configs this node missed.
@@ -2343,10 +2358,11 @@ pub async fn run_member_log(state: Arc<SharedState>) {
 /// populate the `hostname → address` mapping that `manage_proxies` requires
 /// to match services (which store `node_id = hostname`) to connectable peers.
 async fn build_sync_msg(state: &Arc<SharedState>, want_beats: bool) -> Message {
-    let config = state.dynamic_config.read().await.clone();
-    let have = Some(digest(state, &config, want_beats));
+    let current = state.config_hashed.load_full();
+    let (config, hash) = (&current.0, current.1);
+    let have = Some(digest(state, config.version, hash, want_beats));
     let nodes = snapshot_nodes(state);
-    Message::Sync { config, nodes, beats: own_beat(state).into_iter().collect(), have, config_elided: false }
+    Message::Sync { config: (**config).clone(), nodes, beats: own_beat(state).into_iter().collect(), have, config_elided: false }
 }
 
 /// A compact Sync for a peer that speaks delta sync: our own record and
@@ -2355,10 +2371,11 @@ async fn build_sync_msg(state: &Arc<SharedState>, want_beats: bool) -> Message {
 /// what we have that it lacks when it syncs with us in turn. (A peer with
 /// an address hears every NAT'd node's beat from the node itself.)
 async fn build_compact_sync(state: &Arc<SharedState>, want_beats: bool, with_config: bool) -> Message {
-    let config = state.dynamic_config.read().await.clone();
-    let have = Some(digest(state, &config, want_beats));
+    // The config as indexed, with its hash: copied only if it is sent.
+    let current = state.config_hashed.load_full();
+    let have = Some(digest(state, current.0.version, current.1, want_beats));
     let nodes = own_entry(state).into_iter().collect();
-    let (config, config_elided) = if with_config { (config, false) } else { (placeholder_config(), true) };
+    let (config, config_elided) = if with_config { ((*current.0).clone(), false) } else { (placeholder_config(), true) };
     Message::Sync { config, nodes, beats: own_beat(state).into_iter().collect(), have, config_elided }
 }
 
@@ -2368,7 +2385,8 @@ async fn sync_msg_for(state: &Arc<SharedState>, addr: &str, want_beats: bool) ->
     let peer = state.delta_peers.lock().unwrap().get(addr).copied();
     match peer {
         Some(peer) => {
-            let behind = config_newer_than(&*state.dynamic_config.read().await, peer);
+            let current = state.config_hashed.load();
+            let behind = config_newer_than(current.0.version, current.1, peer);
             build_compact_sync(state, want_beats, behind).await
         }
         None => build_sync_msg(state, want_beats).await,
@@ -2378,15 +2396,17 @@ async fn sync_msg_for(state: &Arc<SharedState>, addr: &str, want_beats: bool) ->
 /// Whether `config` is newer than the one a peer reported as (version,
 /// hash): a higher version, or the same one with different content (the
 /// peer then settles it with `supersedes`).
-fn config_newer_than(config: &crate::config::DynamicConfig, (version, hash): (u64, u64)) -> bool {
-    config.version > version || (config.version == version && config_hash(config) != hash)
+fn config_newer_than(ours: u64, our_hash: u64, (version, hash): (u64, u64)) -> bool {
+    ours > version || (ours == version && our_hash != hash)
 }
 
 /// Our reply to a Sync whose sender holds `have`: only the records it
 /// lacks or holds older (departed nodes' "left" records included), beats,
 /// and our config only if it's newer than the sender's.
 async fn build_sync_reply(state: &Arc<SharedState>, have: &messages::SyncDigest) -> Message {
-    let config = state.dynamic_config.read().await.clone();
+    // The config as indexed, with its hash: copied only if it is sent.
+    let current = state.config_hashed.load_full();
+    let (config, hash) = (&current.0, current.1);
     let held: std::collections::HashMap<&str, u64> = have.records.iter().map(|(id, v)| (id.as_str(), *v)).collect();
     let newer = |id: &str, version: u64| held.get(id).is_none_or(|v| version > *v);
     let mut nodes: Vec<NodeInfo> = snapshot_nodes(state)
@@ -2404,15 +2424,10 @@ async fn build_sync_reply(state: &Arc<SharedState>, have: &messages::SyncDigest)
     }
     // Ours is newer if its version is, or at one version if it differs (the
     // sender then settles it with `supersedes`).
-    let ours_newer = config.version > have.config_version
-        || (config.version == have.config_version && config_hash(&config) != have.config_hash);
+    let ours_newer = config_newer_than(config.version, hash, (have.config_version, have.config_hash));
     // Which config we have, for the sender to tell whether we're behind.
-    let our_config = messages::SyncDigest {
-        config_version: config.version,
-        config_hash: config_hash(&config),
-        ..Default::default()
-    };
-    let (config, config_elided) = if ours_newer { (config, false) } else { (placeholder_config(), true) };
+    let our_config = messages::SyncDigest { config_version: config.version, config_hash: hash, ..Default::default() };
+    let (config, config_elided) = if ours_newer { ((**config).clone(), false) } else { (placeholder_config(), true) };
     // Beats only if asked, and only ones newer than the sender's.
     let beats = if have.want_beats {
         let held: std::collections::HashMap<&str, u64> = have.beats.iter().map(|(id, b)| (id.as_str(), *b)).collect();
@@ -2442,7 +2457,7 @@ fn placeholder_config() -> crate::config::DynamicConfig {
 
 /// What we hold: every signed node record's version (ours and departed
 /// nodes' included) and our config's version and hash.
-fn digest(state: &SharedState, config: &crate::config::DynamicConfig, want_beats: bool) -> messages::SyncDigest {
+fn digest(state: &SharedState, config_version: u64, config_hash: u64, want_beats: bool) -> messages::SyncDigest {
     let now = Instant::now();
     let mut records: Vec<(String, u64)> = state
         .known_nodes
@@ -2473,12 +2488,12 @@ fn digest(state: &SharedState, config: &crate::config::DynamicConfig, want_beats
     } else {
         Vec::new()
     };
-    messages::SyncDigest { records, config_version: config.version, config_hash: config_hash(config), want_beats, beats, keep_open: false }
+    messages::SyncDigest { records, config_version, config_hash, want_beats, beats, keep_open: false }
 }
 
 /// FNV-1a over the config's JSON: stable across processes, enough to tell
 /// two configs at one version apart.
-fn config_hash(config: &crate::config::DynamicConfig) -> u64 {
+pub(crate) fn config_hash(config: &crate::config::DynamicConfig) -> u64 {
     let bytes = serde_json::to_vec(config).unwrap_or_default();
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
@@ -2600,6 +2615,44 @@ mod tests {
     use super::*;
     use crate::config::{Config, DynamicConfig, ServiceHealth};
     use tokio_util::sync::CancellationToken;
+
+    /// A config of `pad` bytes or so.
+    fn padded_config(pad: usize) -> DynamicConfig {
+        let mut dc: DynamicConfig = serde_json::from_value(serde_json::json!({
+            "version": 7,
+            "serviceGroups": [{"name": "g", "services": [{"name": "api", "nodeId": "n1", "nodePort": 1}]}],
+        }))
+        .unwrap();
+        dc.service_groups[0].services[0].meta.insert("pad".into(), "x".repeat(pad));
+        dc
+    }
+
+    /// A compact sync to a peer holding our config, and a reply to one, both
+    /// leave the config out: building them costs about the same with a
+    /// config near the 2 MiB limit as with a tiny one. Each deep-copied the
+    /// config and serialized it to hash it (9 ms a pair, release, at 1.8 MB),
+    /// per peer, per round, both ways.
+    #[tokio::test]
+    async fn a_sync_that_leaves_the_config_out_doesnt_copy_or_hash_it() {
+        let holding = |dc: DynamicConfig| {
+            SharedState::new(Config { node_id: "me".into(), dynamic_config: dc, ..Config::default() }, String::new(), CancellationToken::new(), None)
+        };
+        let time = |state: Arc<SharedState>| async move {
+            // The peer's digest says it holds exactly our config.
+            let current = state.config_hashed.load_full();
+            let have = digest(&state, current.0.version, current.1, false);
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                let compact = build_compact_sync(&state, false, false).await;
+                assert!(matches!(compact, Message::Sync { config_elided: true, .. }));
+                let reply = build_sync_reply(&state, &have).await;
+                assert!(matches!(reply, Message::Sync { config_elided: true, .. }));
+            }
+            started.elapsed() / 20
+        };
+        let (small, large) = (time(holding(padded_config(0))).await, time(holding(padded_config(1_800_000))).await);
+        assert!(large < small * 10 + Duration::from_millis(1), "{large:?} with a 1.8 MB config against {small:?} with a tiny one");
+    }
 
     /// An offline edit is taken once the node has synced, but the first peer
     /// may itself be behind the cluster (here at v6, the cluster at v8): the
@@ -3737,6 +3790,7 @@ mod tests {
         merge_sync(&sub, None, vec![record("x", "x:1", 10, &x), record("m", "m:1", 20, &m)], vec![], &relayed).await;
         sub.dynamic_config.write().await.version = 3;
         let config = sub.dynamic_config.read().await.clone();
+        sub.index_config(&config);
         let own_version = own_entry(&sub).unwrap().record_version;
 
         // The initiator has x and us current, m at an older version.
@@ -4273,8 +4327,11 @@ mod tests {
     #[tokio::test]
     async fn a_newer_config_reaches_a_peer_from_a_node_nobody_dials() {
         let (a, b) = (state_for("a"), state_for("b"));
-        a.dynamic_config.write().await.version = 6;
-        b.dynamic_config.write().await.version = 5;
+        for (state, version) in [(&a, 6), (&b, 5)] {
+            let mut dc = state.dynamic_config.write().await;
+            dc.version = version;
+            state.index_config(&dc);
+        }
         // a syncs with b, which says (in its reply) which config it has.
         a.delta_peers.lock().unwrap().insert("b:1".into(), (0, 0));
         let Message::Sync { have, .. } = sync_msg_for(&a, "b:1", false).await else { unreachable!() };
@@ -4439,7 +4496,7 @@ mod tests {
             String::new(),
         );
         let addr_of = || natd.known_nodes.load()["x"].addr.clone();
-        let in_digest = || digest(&natd, &DynamicConfig::default(), false).records.iter().any(|(id, _)| id == "x");
+        let in_digest = || digest(&natd, 0, 0, false).records.iter().any(|(id, _)| id == "x");
         let rec = record("x", "0.0.0.0:8080", 10, &x);
         let from_m = SyncSource { cn: Some("m"), host: Some("10.0.0.66"), contact_addr: None };
         let from_b = SyncSource { cn: Some("b"), host: Some("10.0.0.2"), contact_addr: None };
@@ -4717,5 +4774,34 @@ mod tests {
         merge_sync(&sub, None, vec![record("x", "x:1", 60, &reissued)], vec![], &from_m).await;
         assert!(known(), "back on a new certificate");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Certificate fingerprints in `revoked.certs` count however they are
+/// written (with colons, in uppercase), as `tls::Revocations::set` takes
+/// them.
+#[cfg(test)]
+mod fingerprint_spelling {
+    use super::*;
+    use crate::config::{Config, DynamicConfig};
+
+    /// A config that still revokes its signer, the fingerprint written with
+    /// colons or in uppercase, doesn't count as lifting that revocation: it
+    /// did, and the node asked peers for their history for nothing.
+    #[test]
+    fn revocation_lifted_by_compares_normalized_fingerprints() {
+        let dir = std::env::temp_dir().join(format!("stouter_review_lift_{}_{}", std::process::id(), rand::random::<u64>()));
+        let cfg = Config { node_id: "n1".into(), admin_cns: vec!["admin".into()], require_signed_config: true, ..Config::default() };
+        let node = crate::state::test_support::tls_state_with(&dir, cfg, String::new());
+        let admin = crate::pki::load_or_create(dir.to_str().unwrap(), "admin").unwrap();
+        let fp = crate::tls::fingerprint(admin.node_cert_der.as_ref());
+        let upper = fp.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+        let mut dc = DynamicConfig { version: 5, ..Default::default() };
+        dc.revoked.certs.push(upper);
+        node.tls.as_ref().unwrap().revocations().set(&dc.revoked);
+        let incoming = crate::signing::sign(&dc, &crate::signing::Signer::from_material(&admin).unwrap()).unwrap();
+        let lifted = revocation_lifted_by(&node, &incoming);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!lifted, "the incoming config still revokes its signer's certificate");
     }
 }

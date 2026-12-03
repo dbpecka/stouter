@@ -221,16 +221,17 @@ fn find_service_nodes(service_name: &str, state: &SharedState) -> Vec<Backend> {
 /// Every known node hosting `service_name`, sorted by node id so balancer
 /// state maps to a stable node across connections. Unfiltered.
 pub(super) fn service_backends(service_name: &str, state: &SharedState) -> Vec<Backend> {
-    let idx = state.service_index.load();
+    let by_service = state.instances_by_service.load();
     let kn = state.known_nodes.load();
 
-    let mut backends: Vec<Backend> = idx
-        .iter()
-        .filter(|((_, svc), _)| svc == service_name)
-        .filter_map(|((node_id, _), svc)| {
+    let mut backends: Vec<Backend> = by_service
+        .get(service_name)
+        .into_iter()
+        .flatten()
+        .filter_map(|(node_id, svc)| {
             // A node never lists itself among its peers, but an instance on
             // this node (`nodeSubscribe`) is a backend too, reached directly.
-            let node = kn.get(node_id).cloned().or_else(|| own_node(state).filter(|own| own.id == *node_id))?;
+            let node = kn.get(node_id).map(routing_copy).or_else(|| own_node(state).filter(|own| own.id == *node_id))?;
             Some(Backend {
                 node,
                 weight: svc.weight,
@@ -248,6 +249,32 @@ pub(super) fn service_backends(service_name: &str, state: &SharedState) -> Vec<B
 
     backends.sort_by(|a, b| a.node.id.cmp(&b.node.id));
     backends
+}
+
+/// What of `node` choosing and reaching it takes, copied per request: not
+/// its signed record and beat (kilobytes, mostly a certificate), only
+/// whether it has a record (see [`tunnel_routes`]).
+fn routing_copy(node: &NodeInfo) -> NodeInfo {
+    NodeInfo {
+        id: node.id.clone(),
+        addr: node.addr.clone(),
+        relay: node.relay.clone(),
+        last_seen: node.last_seen,
+        health: node.health.clone(),
+        heartbeat: node.heartbeat,
+        heard_at: node.heard_at,
+        signed: node.signed.as_ref().map(|_| crate::config::SignedNode {
+            record_json: String::new(),
+            cert: String::new(),
+            signature: String::new(),
+        }),
+        relays: node.relays.clone(),
+        addr_relayed: node.addr_relayed,
+        subscriber: node.subscriber,
+        registered_here: node.registered_here,
+        record_version: node.record_version,
+        beat: None,
+    }
 }
 
 /// This node, as a backend for services it hosts itself: only a

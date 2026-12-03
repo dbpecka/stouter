@@ -164,9 +164,10 @@ impl Balancer {
     /// bounded. Takes the service's full instance set: `pick` may be given a
     /// subset (an L7 route), which must not erase other nodes' ejection state.
     pub fn retain_nodes(&self, all: &[Backend]) {
+        let ids: std::collections::HashSet<&str> = all.iter().map(|b| b.node.id.as_str()).collect();
         let mut inner = self.inner.lock().unwrap();
-        inner.current.retain(|id, _| all.iter().any(|b| &b.node.id == id));
-        inner.outliers.retain(|id, _| all.iter().any(|b| &b.node.id == id));
+        inner.current.retain(|id, _| ids.contains(id.as_str()));
+        inner.outliers.retain(|id, _| ids.contains(id.as_str()));
     }
 
     /// Record that a tunnel to `node_id` was established.

@@ -219,7 +219,7 @@ pub fn verify(dc: &DynamicConfig, tls: &TlsContext, admin_cns: &[String]) -> Res
     // A config revoking the certificate that signed it would leave nothing
     // vouching for it: refused, rather than adopted as signed by no one.
     let signer_fp = crate::tls::fingerprint_hex(&unhex(&sig.signer_cert).context("signer certificate")?);
-    if config.revoked.nodes.contains(&signer) || config.revoked.certs.contains(&signer_fp) {
+    if config.revoked.nodes.contains(&signer) || config.revoked.lists_cert(&signer_fp) {
         bail!("config version {} revokes the certificate that signed it ('{signer}'): another admin must sign it", dc.version);
     }
     config.signature = Some(sig.clone());
@@ -548,5 +548,37 @@ mod tests {
         node.revocations().set(&crate::config::Revoked { nodes: vec!["admin".into()], certs: vec![] });
         assert!(verify(&signed, &node, &admins).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Certificate fingerprints in `revoked.certs` count however they are
+/// written (with colons, in uppercase), as `tls::Revocations::set` takes
+/// them.
+#[cfg(test)]
+mod fingerprint_spelling {
+    use super::*;
+
+    /// A config revoking its own signer is refused, however the fingerprint
+    /// is written (as `openssl x509 -fingerprint` prints it, say). One with
+    /// colons passed, and once in force its own signature no longer
+    /// verified (on restart `startup_config` refused the node's own file).
+    #[test]
+    fn a_config_revoking_its_signer_by_any_spelling_is_refused() {
+        let dir = std::env::temp_dir().join(format!("stouter_review_fp_{}_{}", std::process::id(), rand::random::<u64>()));
+        let admin = crate::pki::load_or_create(dir.to_str().unwrap(), "admin").unwrap();
+        let node = TlsContext::new(&crate::pki::load_or_create(dir.to_str().unwrap(), "node").unwrap()).unwrap();
+        let fp = crate::tls::fingerprint(admin.node_cert_der.as_ref());
+        let openssl_style = fp.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+        let mut dc = DynamicConfig { version: 2, ..Default::default() };
+        dc.revoked.certs.push(openssl_style);
+        let signed = sign(&dc, &Signer::from_material(&admin).unwrap()).unwrap();
+        let admins = ["admin".to_string()];
+        let accepted = verify(&signed, &node, &admins);
+        // What the node does once it holds it.
+        node.revocations().set(&signed.revoked);
+        let again = verify(&signed, &node, &admins);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(again.is_err(), "once in force, the config's own signer is revoked");
+        assert!(accepted.is_err(), "a config revoking its own signer (fingerprint with colons, uppercase) was accepted");
     }
 }

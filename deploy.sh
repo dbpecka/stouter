@@ -196,7 +196,7 @@ fi
 
 echo "==> Restarting container"
 debug "Removing existing container if present: $CONTAINER_NAME"
-# Give in-flight connections stouter's full 30s drain (Docker's default is 10s).
+# Give stouter's whole shutdown (27s, draining in-flight connections) time to run (Docker's default is 10s).
 remote_sudo "
   if docker inspect $CONTAINER_NAME >/dev/null 2>&1; then
     docker stop -t 30 $CONTAINER_NAME >/dev/null

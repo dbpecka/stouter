@@ -692,41 +692,50 @@ failing test or script, and every repro was run again here. Numbered on.
   until restarted. Fix: take any valid certificate that differs, tell old
   from new by `not_before`, always leave a revoked one, warn when skipping.
   Fixed: a copied-in certificate is taken if it was issued after the one in use (by `not_before`), however long it lasts, or if the one in use is revoked or expired; it must pass `check_identity` (the cluster's CA, not revoked, its key). The reviewer's test passes.
-- [ ] **102. Every sync and sync reply deep-clones and hashes the whole config, even when it isn't sent.**
+- [x] **102. Every sync and sync reply deep-clones and hashes the whole config, even when it isn't sent.**
   `build_compact_sync` / `build_sync_reply` clone a config of up to 2 MiB
   under its read lock, then serialize it to hash it 1-3 times. Release: 9 ms
   per sync pair with a 1.8 MB config (about 0.5 s of CPU per round at 50
   peers). Fix: hash once at `index_config`, build from `config_now`, clone
   only to send.
+  Fixed: syncs and sync replies are built from the indexed config (`config_now`) with its hash, computed once per change (`config_hashed`); the config is copied only when sent. A test: building both with a 1.8 MB config costs about what it does with a tiny one.
 
 ## Low
 
-- [ ] **103. Shutdown can take 35-40 s, past the `docker stop -t 30` the scripts and README use:**
+- [x] **103. Shutdown can take 35-40 s, past the `docker stop -t 30` the scripts and README use:**
   leave broadcast (up to 5 s), then the 30 s drain, then the span flush (up
   to 5 s), in a row. A test: 35 s. Fix: one deadline under the stop timeout.
-- [ ] **104. Subscribers keep warm connections and a mux session to nodes hosting only services they're denied:**
+  Fixed: one 27 s deadline for the whole shutdown (`SHUTDOWN_BUDGET`): the leave broadcast runs while in-flight work drains, and the span flush gets what is left (2 s kept for it). The reviewer's test (one tunnel open, one peer that never answers) finishes under 30 s; README and deploy.sh say so.
+- [x] **104. Subscribers keep warm connections and a mux session to nodes hosting only services they're denied:**
   `proxied_nodes` applies `subscribeFilter` but not the policy.
-- [ ] **105. Each request and TCP connection scans the whole service index and deep-clones every instance's `NodeInfo`:**
+  Fixed: `proxied_nodes` leaves out services the policy keeps this node from, so no warm connections or mux session go to a node hosting only those. A test.
+- [x] **105. Each request and TCP connection scans the whole service index and deep-clones every instance's `NodeInfo`:**
   37 us per request in release with 2000 index entries. Fix: a per-service
   index of `Arc`s; `retain_nodes` with a set.
+  Fixed: partly: a service's instances are indexed by name (`instances_by_service`), backends copy only what routing needs of each node (not its signed record and beat), and `retain_nodes` uses a set. The reviewer's case (release): 37 us to 20 us per request. Left: per-instance string copies and `prefer_healthy`'s lookups.
 - [ ] **106. A merged sync that changes nothing still copies the known-nodes map** (O(N^2) per round): store only when changed.
-- [ ] **107. With `requireSignedConfig`, every config poll verifies the signed file under the config write lock on an async worker:**
+  Open: every merged sync changes the source node's liveness timestamps, so the map always changes; avoiding the copy needs `Arc<NodeInfo>` values (or liveness kept apart), a wider change than this finding warrants on its own.
+- [x] **107. With `requireSignedConfig`, every config poll verifies the signed file under the config write lock on an async worker:**
   8 ms (release, 1.8 MB) each 10 s that every reader waits behind. Fix:
   skip an unchanged file; verify outside the lock.
+  Fixed: the poll skips a pass when neither the file's text nor the config in force changed since the last one, so an unchanged signed file isn't verified again (under the write lock) every 10 s; a changed one still is, once. Not covered by a test (it would need a paused clock across poll rounds).
 - [x] **108. #91's fallback is undone by `edited_while_stopped`:** with history
   [v3 signed, v4 unsigned], `startup_config` picks v3, then
   `edited_while_stopped` starts the daemon on unverified v4. Fix: use the
   newest entry that verifies there too.
   Fixed: with `requireSignedConfig`, the edited-while-stopped check compares against the history only up to its newest entry an admin signed (`signed_history`). A test: history [v3 signed, v4 unsigned] starts the daemon on v3.
-- [ ] **109. Fingerprints compared as written:** `signing::verify`'s
+- [x] **109. Fingerprints compared as written:** `signing::verify`'s
   revokes-its-own-signer check, `revocation_lifted_by` (asks peers for
   history for nothing), and `revoke`/`unrevoke` (a colon or uppercase entry
   can't be lifted; revoke adds a duplicate). No evasion: `Revocations::set`
   normalises. Fix: normalise `revoked.certs` on decode, or compare normalised.
-- [ ] **110. A refused change exits 1 in the file but 2 (or 3) through the daemon,** against #70:
+  Fixed: `Revoked::lists_cert` compares normalised; used by `verify`'s revokes-its-own-signer check, `revocation_lifted_by`, and `revoke`'s duplicate check, and `unrevoke` lifts an entry however it is written. Three tests.
+- [x] **110. A refused change exits 1 in the file but 2 (or 3) through the daemon,** against #70:
   `save_local_change` bails with anyhow instead of `refused_change`.
-- [ ] **111. README says CLI changes with no daemon running are recorded in the history:** since #51 they
+  Fixed: `save_local_change` refuses a config problem as `MutateErr::Invalid` (exit 2) and a certificate not in adminCns as `Unauthorized` (exit 3), as through a daemon. A test, and the reviewer's script: both paths exit 2.
+- [x] **111. README says CLI changes with no daemon running are recorded in the history:** since #51 they
   aren't (nor can `config rollback --to` reach them); the History help text likewise.
+  Fixed: README and the `config history` help now say a change made in the file with no daemon running is recorded once the daemon takes it.
 
 Refuted: a partial length prefix holds only the peer's bounded idle slot;
 half-close over a mesh tunnel works.

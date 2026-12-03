@@ -26,8 +26,13 @@ use config::{Config, Service};
 use gossip::messages::{AdminErrCode, AdminOp, AdminResult, Message};
 use state::SharedState;
 
-/// Maximum time to wait for in-flight connections to drain on shutdown.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a graceful shutdown takes, all of it (leaving, draining in-flight
+/// work, flushing spans): under the 30 s `docker stop -t 30` gives before
+/// it kills the process (deploy.sh, docker-create.sh and the README use it).
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(27);
+
+/// Of [`SHUTDOWN_BUDGET`], the part kept for exporting the last spans.
+const FLUSH_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(name = "stouter", about = "Light-weight service discovery and tunneling")]
@@ -117,8 +122,9 @@ enum ConfigAction {
         #[arg(long)]
         force: bool,
     },
-    /// List the versions of the dynamic config a daemon took (or, with no
-    /// daemon, the local file's), with when, who and what changed
+    /// List the versions of the dynamic config a daemon took (with no
+    /// daemon, the ones it took before it stopped), with when, who and what
+    /// changed
     History {
         /// Address `host:port` of the daemon to ask (defaults to this
         /// host's history file).
@@ -1776,25 +1782,29 @@ async fn shutdown_signal() -> &'static str {
 /// Graceful shutdown: broadcast NodeLeave, stop accepting, drain in-flight.
 async fn graceful_drain(state: std::sync::Arc<SharedState>) {
     info!("shutting down gracefully...");
+    // One deadline for all of it: leaving, then draining, then flushing,
+    // each with its own timeout, could take 40 s, past `docker stop -t 30`.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+    let drain_until = if state.tracer.get().is_some() { deadline - FLUSH_BUDGET } else { deadline };
 
     // Signal all listeners and background loops to stop.
     state.shutdown.cancel();
 
-    // Broadcast NodeLeave so peers stop routing to us.
-    if !state.config.node_id.is_empty() {
-        info!("broadcasting NodeLeave for {}", state.config.node_id);
-        // Our record now says we left; gossip relays it to nodes the leave
-        // message doesn't reach.
-        let (heartbeat, record) = gossip::final_record(&state);
-        gossip::broadcast_message(
-            &state,
-            Message::NodeLeave { id: state.config.node_id.clone(), heartbeat, record },
-        )
-        .await;
-    }
-
-    // Wait for in-flight connections to finish.
-    if state.in_flight.wait_zero(DRAIN_TIMEOUT).await {
+    // Broadcast NodeLeave so peers stop routing to us, while in-flight
+    // connections finish (a slow peer mustn't eat into their time).
+    let leave = async {
+        if !state.config.node_id.is_empty() {
+            info!("broadcasting NodeLeave for {}", state.config.node_id);
+            // Our record now says we left; gossip relays it to nodes the leave
+            // message doesn't reach.
+            let (heartbeat, record) = gossip::final_record(&state);
+            let leave = Message::NodeLeave { id: state.config.node_id.clone(), heartbeat, record };
+            let _ = tokio::time::timeout_at(drain_until, gossip::broadcast_message(&state, leave)).await;
+        }
+    };
+    let drain = state.in_flight.wait_zero(drain_until.saturating_duration_since(tokio::time::Instant::now()));
+    let ((), drained) = tokio::join!(leave, drain);
+    if drained {
         info!("all connections drained");
     } else {
         info!("drain timeout reached, shutting down with connections still active");
@@ -1802,7 +1812,7 @@ async fn graceful_drain(state: std::sync::Arc<SharedState>) {
 
     // Export spans still queued, so the last requests' traces aren't lost.
     if let Some(tracer) = state.tracer.get() {
-        tracer.flush(Duration::from_secs(5)).await;
+        tracer.flush(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
     }
 }
 
@@ -2604,14 +2614,29 @@ fn parse_routes(service: &str, arg: &str) -> Result<Vec<config::Route>> {
 /// With `requireSignedConfig` the change is signed with the CLI's
 /// certificate, which must be an admin's, or peers (and the local daemon)
 /// would refuse it.
-fn save_local_change(
+///
+/// A change refused as a daemon would refuse it (a config problem, a
+/// certificate not in adminCns) exits with the status it would through
+/// the daemon (see [`refused_change`]).
+fn save_local_change(cfg: &mut Config, before: &config::DynamicConfig, path: &str, cert_dir: Option<&str>) -> Result<()> {
+    match try_save_local_change(cfg, before, path, cert_dir) {
+        Err(e) => match e.downcast_ref::<config::MutateErr>() {
+            Some(refused) => refused_change(refused),
+            None => Err(e),
+        },
+        saved => saved,
+    }
+}
+
+/// [`save_local_change`], a refusal as a [`config::MutateErr`] in the error.
+fn try_save_local_change(
     cfg: &mut Config,
     before: &config::DynamicConfig,
     path: &str,
     cert_dir: Option<&str>,
 ) -> Result<()> {
     if let Some(problem) = config::new_problem(before, &cfg.dynamic_config) {
-        anyhow::bail!("{problem}");
+        return Err(config::MutateErr::Invalid(problem).into());
     }
     // The file must still hold the config the change was made on: saving
     // over a newer one (a daemon's, a hand edit's) would undo it.
@@ -2623,10 +2648,11 @@ fn save_local_change(
         let material = load_cli_material(cfg, cert_dir)?;
         let signer = tls::cert_cn(&material.node_cert_der).unwrap_or_default();
         if !cfg.admin_cns.contains(&signer) {
-            anyhow::bail!(
+            return Err(config::MutateErr::Unauthorized(format!(
                 "this cluster accepts only signed config changes (requireSignedConfig), and the certificate \
                  in use ('{signer}') is not in adminCns: pass --cert-dir with an admin's certificate"
-            );
+            ))
+            .into());
         }
         // Only on what an admin signed: signing the file's config as it
         // stands would sign, along with this change, any edit made in the
@@ -2697,6 +2723,37 @@ fn local_tls(cfg: &Config) -> Result<Option<tls::TlsContext>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With one long-lived tunnel open and one peer slow to answer, the
+    /// shutdown is done before `docker stop -t 30` (deploy.sh,
+    /// docker-create.sh, README) kills the daemon. Leaving (up to 5 s), then
+    /// draining (30 s), then flushing spans (5 s) took 35 s or more.
+    #[tokio::test(start_paused = true)]
+    async fn the_shutdown_fits_in_docker_stop_t_30() {
+        let dir = std::env::temp_dir().join(format!("stouter_drain_{}_{}", std::process::id(), rand::random::<u64>()));
+        let state = state::test_support::tls_state(&dir, "me");
+        // A peer that takes connections and never finishes a handshake.
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = slow.accept().await {
+                held.push(tcp);
+            }
+        });
+        state
+            .update_known_nodes(|kn| {
+                kn.insert("slow".into(), config::NodeInfo { id: "slow".into(), addr: slow_addr.clone(), ..Default::default() });
+            })
+            .await;
+        // A websocket, a database connection: work that doesn't end on its own.
+        let _long_lived = state.in_flight.track();
+        let started = tokio::time::Instant::now();
+        graceful_drain(state).await;
+        let took = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(took < Duration::from_secs(30), "the drain took {took:?}: docker stop -t 30 kills the daemon first");
+    }
 
     /// A CA, and certificates for `names` issued by it: (dir, material by name).
     fn cluster_certs(names: &[&str]) -> (std::path::PathBuf, std::collections::HashMap<String, pki::PkiMaterial>) {
@@ -3045,6 +3102,32 @@ mod tests {
         let mut c = a.clone();
         c.service_groups[0].services[0].node_port = 2;
         assert!(!a.same_settings(&c));
+    }
+
+    /// A change refused in the file carries the same refusal (so the same
+    /// exit status) as through a daemon: a config problem is Invalid (2),
+    /// a certificate not in adminCns Unauthorized (3). Both exited 1.
+    #[test]
+    fn a_change_refused_in_the_file_is_refused_as_through_a_daemon() {
+        let (dir, _) = cluster_certs(&["someone"]);
+        let path = dir.join("stouter.json");
+        let path = path.to_str().unwrap();
+        let before = api_on_port(3000);
+        let save = |cfg: &Config| {
+            Config { dynamic_config: before.clone(), ..cfg.clone() }.save(path).unwrap();
+            let mut changed = cfg.clone();
+            try_save_local_change(&mut changed, &before, path, dir.join("someone").to_str())
+        };
+        let refused = |err: anyhow::Error| err.downcast::<config::MutateErr>().map(|e| exit_code_for(AdminErrCode::from(&e)));
+        // A domain claimed by two services: a new problem.
+        let mut broken = Config { dynamic_config: before.clone(), ..Config::default() };
+        let services = &mut broken.dynamic_config.service_groups[0].services;
+        services[0].domains = vec!["x.example.com".into()];
+        services.push(config::Service { name: "other".into(), ..services[0].clone() });
+        assert_eq!(refused(save(&broken).expect_err("refused")).ok(), Some(2));
+        let not_admin = Config { require_signed_config: true, admin_cns: vec!["admin".into()], dynamic_config: before.clone(), ..Config::default() };
+        assert_eq!(refused(save(&not_admin).expect_err("refused")).ok(), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
