@@ -623,7 +623,7 @@ failing test or script, and every repro was run again here. Numbered on.
 
 ## High
 
-- [ ] **94. A 513th tunnel on one mux session resets the 512 already open on it.**
+- [x] **94. A 513th tunnel on one mux session resets the 512 already open on it.**
   `src/mux.rs` keeps yamux's default `max_num_streams` (512), and
   `MuxPool::open_stream` doesn't count streams. A subscriber sends every
   tunnel to a node over one session (TCP connections and pooled HTTP
@@ -631,7 +631,8 @@ failing test or script, and every repro was run again here. Numbered on.
   `TooManyStreams` and drops every stream on the connection. A test: 512 of
   512 open tunnels broke. Fix: count open streams per session and fall back
   to a pooled or cold connection (or another session) well below the limit.
-- [ ] **95. An offline edit is lost without a trace if its first sync is with a peer behind the cluster.**
+  Fixed: the pool opens at most 448 streams on a session (`MAX_STREAMS_PER_SESSION`); past that a tunnel goes by a pooled or new connection, and a place freed is used again. A test: a full session sends the next tunnel elsewhere and all 448 open tunnels still carry data.
+- [x] **95. An offline edit is lost without a trace if its first sync is with a peer behind the cluster.**
   `caught_up` (state.rs) is any merged sync (#56 left this). The edit is
   rebased onto the lagging peer's config and taken as the next version. The
   cluster's newer config then replaces it outright, and `persist_to_file`
@@ -641,6 +642,7 @@ failing test or script, and every repro was run again here. Numbered on.
   newer config drops a change this node made, rebase that change onto it (or
   set it aside as `.unapplied`); don't count a sync with a peer below the
   highest version seen as caught up.
+  Fixed: a change this node makes (admin RPC, push, or an edit the poll takes; unsigned clusters) is remembered until a peer's sync digest shows it holding that version. If a newer config replaces it first, the change is made again on top of it as the next version (or, meeting a change of the newer config, set aside as `.unapplied` with a warning). The reviewer's case now ends with the edit in v9; once a peer holds a change, a newer config that removes it is taken as it is. ("Caught up" still means any merged sync.)
 
 ## Medium
 
@@ -705,10 +707,11 @@ failing test or script, and every repro was run again here. Numbered on.
 - [ ] **107. With `requireSignedConfig`, every config poll verifies the signed file under the config write lock on an async worker:**
   8 ms (release, 1.8 MB) each 10 s that every reader waits behind. Fix:
   skip an unchanged file; verify outside the lock.
-- [ ] **108. #91's fallback is undone by `edited_while_stopped`:** with history
+- [x] **108. #91's fallback is undone by `edited_while_stopped`:** with history
   [v3 signed, v4 unsigned], `startup_config` picks v3, then
   `edited_while_stopped` starts the daemon on unverified v4. Fix: use the
   newest entry that verifies there too.
+  Fixed: with `requireSignedConfig`, the edited-while-stopped check compares against the history only up to its newest entry an admin signed (`signed_history`). A test: history [v3 signed, v4 unsigned] starts the daemon on v3.
 - [ ] **109. Fingerprints compared as written:** `signing::verify`'s
   revokes-its-own-signer check, `revocation_lifted_by` (asks peers for
   history for nothing), and `revoke`/`unrevoke` (a colon or uppercase entry

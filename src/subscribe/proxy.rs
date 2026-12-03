@@ -308,9 +308,9 @@ async fn send_and_check_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// An established tunnel to a remote node, ready for proxying.
 pub(super) enum Tunnel {
-    /// A stream on a pooled yamux session, and a handle keeping that
-    /// session running while the stream is in use.
-    Mux(Compat<yamux::Stream>, #[allow(dead_code)] crate::mux::MuxHandle),
+    /// A stream on a pooled yamux session, and its lease (keeping that
+    /// session running, and the stream counted, while it is in use).
+    Mux(Compat<yamux::Stream>, #[allow(dead_code)] crate::mux::StreamLease),
     /// A dedicated mTLS connection (boxed: a TLS stream is large).
     Mesh(Box<MeshStream>),
     /// A service on this node itself (`nodeSubscribe`), reached directly.

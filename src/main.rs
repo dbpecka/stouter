@@ -509,7 +509,7 @@ async fn main() -> Result<()> {
             let edited_offline = if first_start_alone {
                 None
             } else {
-                edited_while_stopped(&cfg, &history)
+                edited_while_stopped(&cfg, signed_history(&cfg, &tls_ctx, &history))
             };
             if let Some(ran) = &edited_offline {
                 tracing::info!(
@@ -1627,6 +1627,20 @@ fn startup_config(
             cfg.dynamic_config.clone()
         }
     }
+}
+
+/// `history` up to its newest entry an admin signed, with
+/// `requireSignedConfig` (what [`startup_config`] may fall back to): an
+/// entry after it, unsigned, is no config this node may start on. All of
+/// it otherwise.
+fn signed_history<'a>(cfg: &Config, tls_ctx: &tls::TlsContext, history: &'a [history::HistoryEntry]) -> &'a [history::HistoryEntry] {
+    if !cfg.require_signed_config {
+        return history;
+    }
+    let newest_signed = history
+        .iter()
+        .rposition(|entry| entry.config.as_ref().is_some_and(|dc| signing::verify(dc, tls_ctx, &cfg.admin_cns).is_ok()));
+    &history[..newest_signed.map_or(0, |i| i + 1)]
 }
 
 /// The config the daemon last ran (`history`'s newest entry), if the config
@@ -2749,6 +2763,43 @@ mod tests {
         // Without requireSignedConfig the file is the config.
         let open = Config { require_signed_config: false, ..cfg };
         assert_eq!(port_of(&startup_config(&open, &tls_ctx, "stouter.json", &history)), 6666);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With requireSignedConfig and a history ending [v3 signed, v4 not],
+    /// a file that doesn't verify starts the daemon on v3 (#91), and so
+    /// does the check for an edit made while stopped: it compared with v4,
+    /// the history's last entry, and started the daemon on that.
+    #[test]
+    fn a_signing_daemon_starts_on_no_unsigned_history_entry() {
+        let (dir, certs) = cluster_certs(&["admin", "n1"]);
+        let tls_ctx = tls::TlsContext::new(&certs["n1"]).unwrap();
+        let admin = signing::Signer::from_material(&certs["admin"]).unwrap();
+        let v3 = signing::sign(&config::DynamicConfig { version: 3, ..api_on_port(3000) }, &admin).unwrap();
+        let v4 = config::DynamicConfig { version: 4, ..api_on_port(6666) };
+        let entry = |dc: &config::DynamicConfig| history::HistoryEntry {
+            version: dc.version,
+            changed_by: String::new(),
+            at_ms: 0,
+            signed_by: None,
+            changes: vec![],
+            config: Some(dc.clone()),
+        };
+        let history = [entry(&v3), entry(&v4)];
+        let mut cfg = Config {
+            node_id: "n1".into(),
+            require_signed_config: true,
+            admin_cns: vec!["admin".into()],
+            dynamic_config: v4.clone(),
+            ..Config::default()
+        };
+        // As the daemon starts.
+        cfg.dynamic_config = startup_config(&cfg, &tls_ctx, "stouter.json", &history);
+        let started = edited_while_stopped(&cfg, signed_history(&cfg, &tls_ctx, &history)).unwrap_or_else(|| cfg.dynamic_config.clone());
+        assert_eq!((started.version, port_of(&started)), (3, 3000), "only what an admin signed");
+        // Without requireSignedConfig, the history is as it is.
+        let open = Config { require_signed_config: false, ..cfg };
+        assert_eq!(signed_history(&open, &tls_ctx, &history).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

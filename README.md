@@ -761,6 +761,7 @@ When a subscribe proxy needs to reach service `api` on node `host2`:
    - **Reverse pool** — an idle reverse connection the target node holds to
      this daemon (when this daemon is one of a NAT'd node's relays)
    - **Mux session** — open a new yamux stream on an existing multiplexed connection
+     (at most 448 open on one session: past that, the next way is used)
    - **Tunnel pool** — use a pre-warmed TCP connection
    - **Cold connect** — open a fresh mTLS TCP connection
 

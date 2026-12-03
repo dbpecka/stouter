@@ -531,6 +531,11 @@ pub struct SharedState {
     pub edited_offline: std::sync::atomic::AtomicBool,
     /// Whether a sync with a peer has been merged since this node started.
     pub(crate) synced: std::sync::atomic::AtomicBool,
+    /// The last config change made here (unsigned clusters), until a peer
+    /// is seen holding it: a newer config from a peer that never had it
+    /// would otherwise replace it, and the change be lost without a word
+    /// (see `gossip::carry_own_change`).
+    pub(crate) own_change: Mutex<Option<OwnChange>>,
     /// The config version last warned about for a signer whose certificate
     /// expired (see `renew::warn_if_config_signer_expired`).
     pub(crate) warned_expired_signer: Mutex<Option<u64>>,
@@ -597,6 +602,15 @@ impl Drop for ServedTunnel {
 pub(crate) struct OwnRecord {
     pub record: crate::config::NodeRecord,
     pub signed: Option<crate::config::SignedNode>,
+}
+
+/// A config change this node made: the config it was made on, and what it
+/// made, with that config's content hash (as peers' sync digests carry it).
+#[derive(Debug, Clone)]
+pub(crate) struct OwnChange {
+    pub base: crate::config::DynamicConfig,
+    pub made: crate::config::DynamicConfig,
+    pub hash: u64,
 }
 
 impl SharedState {
@@ -670,6 +684,7 @@ impl SharedState {
             warned_expired_signer: Mutex::new(None),
             edited_offline: std::sync::atomic::AtomicBool::new(false),
             synced: std::sync::atomic::AtomicBool::new(false),
+            own_change: Mutex::new(None),
             delta_peers: Mutex::new(HashMap::new()),
             own_beat: Mutex::new(None),
             leaving: std::sync::atomic::AtomicBool::new(false),

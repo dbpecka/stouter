@@ -31,6 +31,12 @@ const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(1);
 /// session rather than each wait out [`OPEN_STREAM_TIMEOUT`] too.
 const SATURATED_FOR: Duration = Duration::from_secs(2);
 
+/// Most streams the pool opens on one session at once. yamux's own limit
+/// (`max_num_streams`, 512 by default) ends the whole session when a
+/// stream past it is opened, resetting every tunnel on it; past this, a
+/// tunnel goes by another connection instead.
+pub(crate) const MAX_STREAMS_PER_SESSION: usize = 448;
+
 /// Largest first message on a mux stream: a tunnel request, a few KiB even
 /// signed (the caller's certificate travels with it). Plain connections
 /// allow 8 MiB, as a sync can be that large; a stream never carries one.
@@ -82,6 +88,23 @@ pub struct MuxHandle {
     peer_fingerprint: Option<[u8; 32]>,
     /// Until when new tunnels skip this session (see [`SATURATED_FOR`]).
     saturated_until: Arc<Mutex<Option<Instant>>>,
+    /// Streams the pool has open on this session (see
+    /// [`MAX_STREAMS_PER_SESSION`]), each held by a [`StreamLease`].
+    streams: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A stream's place on its session: keeps the session running while the
+/// stream is in use (a session ends once nothing holds a handle to it), and
+/// counts the stream against [`MAX_STREAMS_PER_SESSION`] until dropped.
+pub struct StreamLease {
+    _session: MuxHandle,
+    streams: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        self.streams.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl MuxHandle {
@@ -121,15 +144,16 @@ impl MuxPool {
 
     /// Try to open a new yamux stream on an existing session for `addr`.
     ///
-    /// Returns `None` if no session exists. Removes dead sessions on error.
-    /// With the stream comes a handle to its session: hold it as long as
+    /// Returns `None` if no session exists, or it has
+    /// [`MAX_STREAMS_PER_SESSION`] streams open. Removes dead sessions on
+    /// error. With the stream comes its [`StreamLease`]: hold it as long as
     /// the stream, since a session ends once nothing holds a handle to it
     /// (the pool may drop its own: see [`MuxPool::retain`]).
     ///
     /// With `expect`, only if the session is with that node: sessions are
     /// keyed by address, and a tunnel must reach the node it is meant for
     /// whatever gossip says about who is at that address.
-    pub async fn open_stream(&self, addr: &str, expect: Option<&str>) -> Option<(yamux::Stream, MuxHandle)> {
+    pub async fn open_stream(&self, addr: &str, expect: Option<&str>) -> Option<(yamux::Stream, StreamLease)> {
         let handle = {
             let sessions = self.sessions.lock().unwrap();
             sessions.get(addr)?.clone()
@@ -143,6 +167,14 @@ impl MuxPool {
         if handle.saturated_until.lock().unwrap().is_some_and(|until| Instant::now() < until) {
             return None;
         }
+        // A place for the stream, taken before it is opened so that
+        // concurrent opens can't pass the limit together.
+        if handle.streams.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_STREAMS_PER_SESSION {
+            handle.streams.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            debug!("mux session to {addr} has {MAX_STREAMS_PER_SESSION} streams open; using another connection");
+            return None;
+        }
+        let lease = StreamLease { _session: handle.clone(), streams: handle.streams.clone() };
 
         match tokio::time::timeout(OPEN_STREAM_TIMEOUT, handle.open_stream()).await {
             Err(_) => {
@@ -150,7 +182,7 @@ impl MuxPool {
                 *handle.saturated_until.lock().unwrap() = Some(Instant::now() + SATURATED_FOR);
                 None
             }
-            Ok(Ok(stream)) => Some((stream, handle)),
+            Ok(Ok(stream)) => Some((stream, lease)),
             Ok(Err(e)) => {
                 debug!("mux open_stream to {addr} failed: {e}, removing session");
                 self.sessions.lock().unwrap().remove(addr);
@@ -439,7 +471,7 @@ pub async fn establish_mux_session(
         drive_client_connection(connection, rx, &addr_owned).await;
     });
 
-    Ok(MuxHandle { tx, peer, peer_fingerprint, saturated_until: Arc::default() })
+    Ok(MuxHandle { tx, peer, peer_fingerprint, saturated_until: Arc::default(), streams: Arc::default() })
 }
 
 /// Background task that drives a yamux client connection.
@@ -552,7 +584,7 @@ mod tests {
     async fn a_session_serves_only_the_node_it_is_with() {
         let pool = MuxPool::new();
         let (tx, _rx) = mpsc::channel(1);
-        pool.insert("10.0.0.1:7000".into(), MuxHandle { tx, peer: Some("m".into()), peer_fingerprint: None, saturated_until: Arc::default() });
+        pool.insert("10.0.0.1:7000".into(), MuxHandle { tx, peer: Some("m".into()), peer_fingerprint: None, saturated_until: Arc::default(), streams: Arc::default() });
         // Gossip may claim x is at m's address: x's tunnels still don't
         // ride m's session.
         assert!(pool.open_stream("10.0.0.1:7000", Some("x")).await.is_none());
@@ -566,7 +598,7 @@ mod tests {
         let mut handle = |peer: &str, fp: Option<[u8; 32]>| {
             let (tx, rx) = mpsc::channel(1);
             drivers.push(rx);
-            MuxHandle { tx, peer: Some(peer.into()), peer_fingerprint: fp, saturated_until: Arc::default() }
+            MuxHandle { tx, peer: Some(peer.into()), peer_fingerprint: fp, saturated_until: Arc::default(), streams: Arc::default() }
         };
         pool.insert("m:1".into(), handle("m", Some([1; 32])));
         pool.insert("n:1".into(), handle("n", Some([2; 32])));
@@ -641,6 +673,93 @@ mod tests {
         assert_eq!(reset, 0, "{reset} of 1500 tunnels failed on one worker");
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A subscriber with more tunnels open at once to one node than a mux
+    /// session takes: the pool stops opening streams on it below yamux's
+    /// limit (512), past which yamux ends the session and every tunnel on
+    /// it (512 of 512 broke when a 513th was opened). The extra tunnel goes
+    /// another way; a place freed is used again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_full_of_streams_sends_the_next_tunnel_elsewhere_without_resetting_it() {
+        use crate::state::test_support::{tls_state, tls_state_with};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let dir = std::env::temp_dir().join(format!("stouter_mux_513_{}_{}", std::process::id(), rand::random::<u64>()));
+        // An echo service holding every connection open.
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = service.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = service.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = tcp.read(&mut buf).await {
+                        if n == 0 || tcp.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let dc: crate::config::DynamicConfig = serde_json::from_value(serde_json::json!({
+            "version": 1, "serviceGroups": [{"name": "g", "services": [{"name": "svc", "nodeId": "node", "nodePort": port}]}],
+        }))
+        .unwrap();
+        let node = tls_state_with(&dir, crate::config::Config { node_id: "node".into(), dynamic_config: dc, ..Default::default() }, String::new());
+        let peer = tls_state(&dir, "peer");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        {
+            let node = node.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (tcp, from) = listener.accept().await.unwrap();
+                    crate::io::configure_stream(&tcp); // as the node's listener does
+                    let node = node.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mesh) = node.tls_accept(tcp).await {
+                            crate::gossip::dispatch_connection(mesh, from.to_string(), node).await;
+                        }
+                    });
+                }
+            });
+        }
+        let now_ms = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let pool = MuxPool::new();
+        pool.insert(addr.clone(), establish_mux_session(&addr, &peer).await.unwrap());
+        // As many tunnels as a session takes, each connected (as
+        // `tunnel_via` opens them).
+        let mut open = Vec::new();
+        for _ in 0..MAX_STREAMS_PER_SESSION {
+            let (stream, session) = pool.open_stream(&addr, None).await.expect("a stream");
+            let mut stream = stream.compat();
+            let request = Message::TunnelRequest { node_id: "node".into(), service_name: "svc".into(), timestamp_ms: now_ms(), caller: None };
+            gossip::send_message(&mut stream, &request).await.unwrap();
+            let mut status = [0u8; 1];
+            stream.read_exact(&mut status).await.unwrap();
+            assert_eq!(status, [0x00]);
+            open.push((stream, session));
+        }
+        // One more goes another way.
+        assert!(pool.open_stream(&addr, None).await.is_none(), "the session is full");
+        // Those already open still carry data.
+        let mut broken = 0;
+        for (stream, _) in open.iter_mut() {
+            let ok = async {
+                stream.write_all(b"ping").await?;
+                let mut back = [0u8; 4];
+                stream.read_exact(&mut back).await?;
+                std::io::Result::Ok(back == *b"ping")
+            };
+            if !matches!(tokio::time::timeout(Duration::from_secs(5), ok).await, Ok(Ok(true))) {
+                broken += 1;
+            }
+        }
+        // One closed frees a place.
+        open.pop();
+        assert!(pool.open_stream(&addr, None).await.is_some(), "a place freed is used again");
+        drop(open);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(broken, 0, "{broken} open tunnels broke when another was asked for on their session");
     }
 
     /// Every tunnel a peer has open through a node counts against it (see

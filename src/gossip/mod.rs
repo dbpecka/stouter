@@ -347,7 +347,10 @@ async fn answer_sync(stream: &mut MeshStream, peer_addr: &str, msg: Message, sta
     // Reply with what the peer lacks (or, to an older peer that sends no
     // digest, with everything).
     let mut reply = match &have {
-        Some(have) => build_sync_reply(state, have).await,
+        Some(have) => {
+            note_peer_holds(state, have.config_version, have.config_hash);
+            build_sync_reply(state, have).await
+        }
         None => build_sync_msg(state, false).await,
     };
     if let Message::Sync { have: Some(ours), .. } = &mut reply {
@@ -445,7 +448,8 @@ async fn handle_admin_request(
         match result {
             Ok(next) => {
                 let new_version = next.version;
-                *dc = next;
+                let before = std::mem::replace(&mut *dc, next);
+                note_own_change(&state, &before, &dc);
                 persist_state_with(&state, &dc);
                 Ok((new_version, dc.clone()))
             }
@@ -735,7 +739,8 @@ pub async fn run_config_poll_loop(state: Arc<SharedState>) {
             new_dc.signature = None;
             new_dc.signed_at = None;
             taken(&state, &file_text);
-            *dc = new_dc.clone();
+            let before = std::mem::replace(&mut *dc, new_dc.clone());
+            note_own_change(&state, &before, &dc);
             persist_state_with(&state, &dc);
             new_dc
         };
@@ -980,6 +985,7 @@ async fn sync_with_peer(state: &Arc<SharedState>, addr: &str, want_beats: bool) 
         // no peer can dial has no other way to pass a change on.
         match &have {
             Some(peer) => {
+                note_peer_holds(state, peer.config_version, peer.config_hash);
                 state.delta_peers.lock().unwrap().insert(addr.to_string(), (peer.config_version, peer.config_hash));
             }
             None => {
@@ -1489,6 +1495,7 @@ fn adopt_if_newer(
         // The signed text decides; the envelope around it may claim more.
         Ok(config) if config.supersedes(dc) => {
             log_adoption(dc, &config, what);
+            let config = carry_own_change(state, dc, config);
             *dc = config;
             persist_state_with(state, dc);
             true
@@ -1499,6 +1506,100 @@ fn adopt_if_newer(
             false
         }
     }
+}
+
+/// Note that this node made `made` on top of `base` (unsigned clusters: in
+/// a signed one, every change is an admin's), until a peer is seen holding
+/// it (see [`carry_own_change`]).
+fn note_own_change(state: &SharedState, base: &crate::config::DynamicConfig, made: &crate::config::DynamicConfig) {
+    if state.config.require_signed_config {
+        return;
+    }
+    let change = crate::state::OwnChange { base: base.clone(), made: made.clone(), hash: config_hash(made) };
+    *state.own_change.lock().unwrap() = Some(change);
+}
+
+/// A peer's sync digest says it holds this config: if it is the change made
+/// here, the cluster has it, and nothing more need be done to keep it.
+fn note_peer_holds(state: &SharedState, version: u64, hash: u64) {
+    let mut own = state.own_change.lock().unwrap();
+    if own.as_ref().is_some_and(|own| own.made.version == version && own.hash == hash) {
+        *own = None;
+    }
+}
+
+/// `incoming`, newer than `dc`, as it should replace `dc`. If `dc` is a
+/// change this node made that no peer is known to hold yet, `incoming` may
+/// have been made without it: by a cluster that had moved on while this
+/// node took an edit on top of a peer that was behind, say. Replacing `dc`
+/// would then lose the change without a word. So the change is made again
+/// on top of `incoming`, as the next version (to reach the cluster as any
+/// change does), unless `incoming` has it already; one that meets a change
+/// in `incoming` is set aside as `<config>.unapplied` instead.
+fn carry_own_change(
+    state: &SharedState,
+    dc: &crate::config::DynamicConfig,
+    incoming: crate::config::DynamicConfig,
+) -> crate::config::DynamicConfig {
+    let mut own_slot = state.own_change.lock().unwrap();
+    let Some(own) = own_slot.take() else { return incoming };
+    // Not what this node holds now (it was replaced already): nothing to carry.
+    if own.made.version != dc.version || !own.made.same_settings(dc) || incoming.version <= dc.version {
+        return incoming;
+    }
+    let path = &state.config_path;
+    let merged = incoming.rebase_edit(&own.base, &own.made);
+    match merged {
+        Some(merged) if merged.same_settings(&incoming) => incoming,
+        Some(merged) => {
+            let made_again = incoming.next_version().ok().and_then(|version| {
+                let next = crate::config::DynamicConfig {
+                    version,
+                    changed_by: state.config.node_id.clone(),
+                    signature: None,
+                    signed_at: None,
+                    ..merged
+                };
+                crate::config::new_problem(&incoming, &next).is_none().then_some(next)
+            });
+            match made_again {
+                Some(next) => {
+                    warn!(
+                        "version {} from the cluster was made without the change this node made as version {}: \
+                         made it again on top, as version {}",
+                        incoming.version, own.made.version, next.version
+                    );
+                    *own_slot = Some(crate::state::OwnChange { base: incoming, hash: config_hash(&next), made: next.clone() });
+                    next
+                }
+                None => {
+                    set_aside_own_change(state, path, &own.made, &incoming);
+                    incoming
+                }
+            }
+        }
+        None => {
+            set_aside_own_change(state, path, &own.made, &incoming);
+            incoming
+        }
+    }
+}
+
+/// Keep `made` (a change of this node's that `incoming` replaces without
+/// it, and that can't be made again on top) as `<config>.unapplied`.
+fn set_aside_own_change(state: &SharedState, path: &str, made: &crate::config::DynamicConfig, incoming: &crate::config::DynamicConfig) {
+    if path.is_empty() {
+        warn!("version {} from the cluster replaces the change this node made as version {}, which it can't be made on top of", incoming.version, made.version);
+        return;
+    }
+    let text = blocking(|| crate::config::Config::load(path))
+        .ok()
+        .and_then(|mut cfg| {
+            cfg.dynamic_config = made.clone();
+            serde_json::to_string_pretty(&cfg).ok()
+        })
+        .unwrap_or_else(|| serde_json::to_string_pretty(made).unwrap_or_default());
+    blocking(|| set_aside_unapplied(state, path, &text, made, incoming));
 }
 
 /// [`adopt_if_newer`] for a config a peer sent. With `requireSignedConfig`,
@@ -2496,6 +2597,54 @@ mod tests {
     use super::*;
     use crate::config::{Config, DynamicConfig, ServiceHealth};
     use tokio_util::sync::CancellationToken;
+
+    /// An offline edit is taken once the node has synced, but the first peer
+    /// may itself be behind the cluster (here at v6, the cluster at v8): the
+    /// edit is made on v6 and taken as v7, and the cluster's v8 (which never
+    /// had it) replaced it, the edit gone from memory and file with no
+    /// `.unapplied` copy and no warning. Now it is made again on top of v8.
+    /// Once a peer is seen holding the change, a newer config that drops it
+    /// (someone removed it) replaces it as usual.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_offline_edit_taken_on_a_lagging_peers_config_survives_the_clusters_newer_one() {
+        let dir = std::env::temp_dir().join(format!("stouter_own_change_{}_{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stouter.json").to_str().unwrap().to_string();
+        let ran = DynamicConfig { version: 5, changed_by: "x".into(), ..named_services(&["api"]) };
+        crate::history::record(&path, &ran);
+        let edit = DynamicConfig { version: 5, ..named_services(&["api", "edited"]) };
+        let cfg = Config { node_id: "me".into(), known_nodes: vec!["10.9.9.9:1".into()], dynamic_config: edit, ..Config::default() };
+        cfg.save(&path).unwrap();
+        // As main.rs starts it: on what it last ran, the edit waiting.
+        let state = SharedState::new(Config { dynamic_config: ran, ..cfg }, path.clone(), CancellationToken::new(), None);
+        state.edited_offline.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // First sync: a peer that is behind the cluster (v6).
+        let v6 = DynamicConfig { version: 6, changed_by: "a".into(), ..named_services(&["api", "a6"]) };
+        merge_sync(&state, Some(v6), vec![], vec![], &SyncSource { cn: Some("lagging"), ..Default::default() }).await;
+        let poll = tokio::spawn(run_config_poll_loop(state.clone()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        poll.abort();
+        assert_eq!(state.dynamic_config.read().await.version, 7, "the edit taken on top of v6");
+
+        // The cluster's config: v8, made without the edit.
+        let v8 = DynamicConfig { version: 8, changed_by: "b".into(), ..named_services(&["api", "a6", "b7", "b8"]) };
+        merge_sync(&state, Some(v8.clone()), vec![], vec![], &SyncSource { cn: Some("up-to-date"), ..Default::default() }).await;
+        let held = state.dynamic_config.read().await.clone();
+        let file = Config::load(&path).unwrap().dynamic_config;
+        assert_eq!((held.version, held.changed_by.as_str()), (9, "me"));
+        assert_eq!(service_names(&held), ["api", "a6", "b7", "b8", "edited"].map(String::from).to_vec(), "{held:?}");
+        assert!(file.same_settings(&held), "the file holds it too");
+
+        // A peer holds v9: the change is in the cluster. A newer config
+        // that removes it is taken as it is.
+        note_peer_holds(&state, held.version, config_hash(&held));
+        let v10 = DynamicConfig { version: 10, changed_by: "b".into(), ..named_services(&["api", "a6", "b7", "b8"]) };
+        merge_sync(&state, Some(v10), vec![], vec![], &SyncSource { cn: Some("up-to-date"), ..Default::default() }).await;
+        let held = state.dynamic_config.read().await.clone();
+        assert_eq!((held.version, service_names(&held)), (10, ["api", "a6", "b7", "b8"].map(String::from).to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A message nested deeper than any stouter sends is refused rather
     /// than decoded level by level until the stack runs out.
