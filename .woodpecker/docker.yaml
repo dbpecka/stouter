@@ -32,9 +32,10 @@ steps:
       # -n, and the scripts' stdin from /dev/null below: Woodpecker feeds
       # this script to the shell on stdin, and ssh would read the rest of it.
       - ssh -n -o BatchMode=yes localhost true
-      # Builds stouter:latest on the "host" from the Dockerfile (minutes).
+      # Builds stouter-e2eci:current on the "host" from the Dockerfile
+      # (minutes); docker-stop.sh then runs that image.
       # SHOW_DEPLOY: deploy.sh's output here as it runs, not only on
       # failure. Both bounded, so a hang ends with the Docker daemon's log
       # rather than at the pipeline's timeout with nothing to go on.
-      - SHOW_DEPLOY=1 timeout 1500 tests/e2e/deploy-host.sh < /dev/null || { tail -n 40 /tmp/dockerd.log; exit 1; }
-      - timeout 300 tests/e2e/docker-stop.sh < /dev/null || { tail -n 40 /tmp/dockerd.log; exit 1; }
+      - CLUSTER=e2eci SHOW_DEPLOY=1 timeout 1500 tests/e2e/deploy-host.sh < /dev/null || { tail -n 40 /tmp/dockerd.log; exit 1; }
+      - IMAGE=stouter-e2eci:current timeout 300 tests/e2e/docker-stop.sh < /dev/null || { tail -n 40 /tmp/dockerd.log; exit 1; }

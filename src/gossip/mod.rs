@@ -669,7 +669,8 @@ pub async fn run_config_poll_loop(state: Arc<SharedState>) {
                     Ok(signed) if signed.supersedes(&dc) => {
                         info!("config file has a newer signed config: version {} -> {}", current_version, signed.version);
                         taken(&state, &file_dc);
-                        *dc = signed.clone();
+                        let before = std::mem::replace(&mut *dc, signed.clone());
+                        note_own_change(&state, &before, &dc);
                         persist_state_with(&state, &dc);
                         drop(dc);
                         state.rebuild_service_index().await;
@@ -1538,34 +1539,35 @@ fn adopt_if_newer(
     }
 }
 
-/// Note that this node made `made` on top of `base` (unsigned clusters: in
-/// a signed one, every change is an admin's), until a peer is seen holding
-/// it (see [`carry_own_change`]).
+/// Note that this node made `made` on top of `base` (or, with
+/// `requireSignedConfig`, took it from its file), until a newer config
+/// replaces it (see [`carry_own_change`]).
 fn note_own_change(state: &SharedState, base: &crate::config::DynamicConfig, made: &crate::config::DynamicConfig) {
-    if state.config.require_signed_config {
-        return;
-    }
-    let change = crate::state::OwnChange { base: base.clone(), made: made.clone(), hash: config_hash(made) };
+    let change = crate::state::OwnChange { base: base.clone(), made: made.clone(), hash: config_hash(made), held: false };
     *state.own_change.lock().unwrap() = Some(change);
 }
 
 /// A peer's sync digest says it holds this config: if it is the change made
-/// here, the cluster has it, and nothing more need be done to keep it.
+/// here, a newer config without it may have been made on top of it. (Only
+/// noted: the peer may itself be behind the cluster, which made its newer
+/// configs without the change; see [`carry_own_change`].)
 fn note_peer_holds(state: &SharedState, version: u64, hash: u64) {
     let mut own = state.own_change.lock().unwrap();
-    if own.as_ref().is_some_and(|own| own.made.version == version && own.hash == hash) {
-        *own = None;
+    if let Some(own) = own.as_mut().filter(|own| own.made.version == version && own.hash == hash) {
+        own.held = true;
     }
 }
 
 /// `incoming`, newer than `dc`, as it should replace `dc`. If `dc` is a
-/// change this node made that no peer is known to hold yet, `incoming` may
-/// have been made without it: by a cluster that had moved on while this
-/// node took an edit on top of a peer that was behind, say. Replacing `dc`
-/// would then lose the change without a word. So the change is made again
+/// change this node made, `incoming` may have been made without it: by a
+/// cluster that had moved on while this node took an edit on top of a peer
+/// that was behind, say. Replacing `dc` would then lose the change without
+/// a word. So, unless `incoming` has it already, the change is made again
 /// on top of `incoming`, as the next version (to reach the cluster as any
-/// change does), unless `incoming` has it already; one that meets a change
-/// in `incoming` is set aside as `<config>.unapplied` instead.
+/// change does). It is set aside as `<config>.unapplied` (with a warning)
+/// instead if it meets a change in `incoming`; if a peer was seen holding
+/// it (`incoming` may have taken it out on purpose; or the peer was itself
+/// behind); or with `requireSignedConfig` (only an admin can sign it again).
 fn carry_own_change(
     state: &SharedState,
     dc: &crate::config::DynamicConfig,
@@ -1573,14 +1575,20 @@ fn carry_own_change(
 ) -> crate::config::DynamicConfig {
     let mut own_slot = state.own_change.lock().unwrap();
     let Some(own) = own_slot.take() else { return incoming };
-    // Not what this node holds now (it was replaced already): nothing to carry.
-    if own.made.version != dc.version || !own.made.same_settings(dc) || incoming.version <= dc.version {
+    // Not what this node holds now (it was replaced already): nothing to
+    // carry. (`incoming` may be at the same version: another config made
+    // at it, that wins the tie.)
+    if own.made.version != dc.version || !own.made.same_settings(dc) || incoming.version < dc.version {
         return incoming;
     }
     let path = &state.config_path;
     let merged = incoming.rebase_edit(&own.base, &own.made);
     match merged {
         Some(merged) if merged.same_settings(&incoming) => incoming,
+        Some(_) if own.held || state.config.require_signed_config => {
+            set_aside_own_change(state, path, &own.made, &incoming);
+            incoming
+        }
         Some(merged) => {
             let made_again = incoming.next_version().ok().and_then(|version| {
                 let next = crate::config::DynamicConfig {
@@ -1599,7 +1607,7 @@ fn carry_own_change(
                          made it again on top, as version {}",
                         incoming.version, own.made.version, next.version
                     );
-                    *own_slot = Some(crate::state::OwnChange { base: incoming, hash: config_hash(&next), made: next.clone() });
+                    *own_slot = Some(crate::state::OwnChange { base: incoming, hash: config_hash(&next), made: next.clone(), held: false });
                     next
                 }
                 None => {
@@ -1675,6 +1683,8 @@ async fn adopt_from_peer(
     match crate::signing::admit_verified(state, verified, &dc) {
         Ok(config) if config.supersedes(&dc) => {
             log_adoption(&dc, &config, what);
+            // Signed: a change made here is never made again (only set aside).
+            let config = carry_own_change(state, &dc, config);
             *dc = config;
             persist_state_with(state, &dc);
             Adoption::Adopted
@@ -4884,5 +4894,186 @@ mod fingerprint_spelling {
         let lifted = revocation_lifted_by(&node, &incoming);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!lifted, "the incoming config still revokes its signer's certificate");
+    }
+}
+
+
+/// An edit taken while the node had caught up only with a peer that was
+/// itself behind the cluster isn't lost without a word when the cluster's
+/// newer config arrives (#112).
+#[cfg(test)]
+mod offline_edit_on_a_lagging_peer {
+    use super::*;
+    use crate::config::{Config, DynamicConfig};
+    use tokio_util::sync::CancellationToken;
+
+    fn services(names: &[&str]) -> DynamicConfig {
+        let services = names
+            .iter()
+            .map(|n| serde_json::from_value(serde_json::json!({"name": n, "nodeId": "n1", "nodePort": 1})).unwrap())
+            .collect();
+        DynamicConfig { service_groups: vec![crate::config::ServiceGroup { name: "g".into(), services }], ..Default::default() }
+    }
+
+    fn names(dc: &DynamicConfig) -> Vec<String> {
+        dc.service_groups.iter().flat_map(|g| g.services.iter().map(|s| s.name.clone())).collect()
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("stouter_offline_lag_{tag}_{}_{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn unapplied_exists(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".unapplied"))
+    }
+
+    /// The usual case stays quiet: a change made here that peers hold, then
+    /// a newer config made on top of it (with it), is replaced with nothing
+    /// set aside.
+    #[tokio::test]
+    async fn a_held_change_replaced_by_a_config_made_on_it_sets_nothing_aside() {
+        let dir = temp_dir("held");
+        let path = dir.join("stouter.json").to_str().unwrap().to_string();
+        let v6 = DynamicConfig { version: 6, ..services(&["api"]) };
+        let cfg = Config { node_id: "me".into(), dynamic_config: v6.clone(), ..Config::default() };
+        cfg.save(&path).unwrap();
+        let state = SharedState::new(cfg, path.clone(), CancellationToken::new(), None);
+        let v7 = DynamicConfig { version: 7, changed_by: "me".into(), ..services(&["api", "mine"]) };
+        *state.dynamic_config.write().await = v7.clone();
+        note_own_change(&state, &v6, &v7);
+        note_peer_holds(&state, 7, config_hash(&v7));
+        let v8 = DynamicConfig { version: 8, changed_by: "b".into(), ..services(&["api", "mine", "b8"]) };
+        merge_sync(&state, Some(v8), vec![], vec![], &SyncSource { cn: Some("b"), ..Default::default() }).await;
+        let held = state.dynamic_config.read().await.clone();
+        let kept_aside = unapplied_exists(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((held.version, names(&held)), (8, vec!["api".into(), "mine".into(), "b8".into()]));
+        assert!(!kept_aside, "a change the newer config has was set aside");
+        assert!(state.own_change.lock().unwrap().is_none(), "still carried");
+    }
+
+    /// #95's case, one step further: the edit (taken as v7 on a lagging
+    /// peer's v6) is broadcast; the lagging peer takes it and its next sync
+    /// digest says it holds v7. Then the cluster's v8 (made on its own v7,
+    /// without the edit) arrives: the edit is set aside as `.unapplied`
+    /// (v8 might have taken it out on purpose, so it isn't made again). The
+    /// peer's digest counted as "the cluster has it", and v8 replaced the
+    /// edit without a word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_offline_edit_a_lagging_peer_holds_is_set_aside_when_the_clusters_newer_config_lacks_it() {
+        let dir = temp_dir("lagack");
+        let path = dir.join("stouter.json").to_str().unwrap().to_string();
+        let ran = DynamicConfig { version: 5, changed_by: "x".into(), ..services(&["api"]) };
+        crate::history::record(&path, &ran);
+        let edit = DynamicConfig { version: 5, ..services(&["api", "edited"]) };
+        let cfg = Config { node_id: "me".into(), known_nodes: vec!["10.9.9.9:1".into()], dynamic_config: edit, ..Config::default() };
+        cfg.save(&path).unwrap();
+        let state = SharedState::new(Config { dynamic_config: ran, ..cfg }, path.clone(), CancellationToken::new(), None);
+        state.edited_offline.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let v6 = DynamicConfig { version: 6, changed_by: "a".into(), ..services(&["api", "a6"]) };
+        merge_sync(&state, Some(v6), vec![], vec![], &SyncSource { cn: Some("lagging"), ..Default::default() }).await;
+        let poll = tokio::spawn(run_config_poll_loop(state.clone()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        poll.abort();
+        let v7 = state.dynamic_config.read().await.clone();
+        assert_eq!((v7.version, names(&v7)), (7, vec!["api".into(), "a6".into(), "edited".into()]), "the edit taken on top of v6");
+
+        // The lagging peer took the broadcast v7; its next sync's digest
+        // says so (what `answer_sync` passes to `note_peer_holds`).
+        note_peer_holds(&state, v7.version, config_hash(&v7));
+
+        // The cluster's v8, built on its own v7 (b7), never had the edit.
+        let v8 = DynamicConfig { version: 8, changed_by: "b".into(), ..services(&["api", "a6", "b7", "b8"]) };
+        merge_sync(&state, Some(v8), vec![], vec![], &SyncSource { cn: Some("up-to-date"), ..Default::default() }).await;
+        let held = state.dynamic_config.read().await.clone();
+        let file = Config::load(&path).unwrap().dynamic_config;
+        let kept_aside = unapplied_exists(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((held.version, file.version), (8, 8), "the cluster's v8 is taken");
+        assert!(kept_aside, "the offline edit is gone: memory v{} {:?}, file v{} {:?}, no .unapplied", held.version, names(&held), file.version, names(&file));
+    }
+
+    /// The same signed offline edit, when the first sync is with an
+    /// up-to-date peer (v8), is kept aside as `.unapplied` with a warning
+    /// (as before; the case below is what differs).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signed_offline_edit_caught_up_with_an_up_to_date_peer_is_set_aside() {
+        let dir = temp_dir("signedctl");
+        let path = dir.join("node.json").to_str().unwrap().to_string();
+        let admin = crate::pki::load_or_create(dir.to_str().unwrap(), "admin").unwrap();
+        let signer = crate::signing::Signer::from_material(&admin).unwrap();
+        let sign = |dc: DynamicConfig| crate::signing::sign(&dc, &signer).unwrap();
+        let ran = sign(DynamicConfig { version: 5, changed_by: "admin".into(), ..services(&["api"]) });
+        crate::history::record(&path, &ran);
+        let edit = sign(DynamicConfig { version: 6, changed_by: "admin".into(), ..services(&["api", "edited"]) });
+        let cfg = Config {
+            node_id: "n1".into(),
+            admin_cns: vec!["admin".into()],
+            require_signed_config: true,
+            known_nodes: vec!["10.9.9.9:1".into()],
+            dynamic_config: edit,
+            ..Config::default()
+        };
+        cfg.save(&path).unwrap();
+        let state = crate::state::test_support::tls_state_with(&dir, Config { dynamic_config: ran, ..cfg }, path.clone());
+        state.edited_offline.store(true, std::sync::atomic::Ordering::Relaxed);
+        let v8 = sign(DynamicConfig { version: 8, changed_by: "admin".into(), ..services(&["api", "b7", "b8"]) });
+        merge_sync(&state, Some(v8), vec![], vec![], &SyncSource { cn: Some("up-to-date"), ..Default::default() }).await;
+        let kept_aside = unapplied_exists(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(kept_aside, "set aside as .unapplied");
+    }
+
+    /// The same in a signed cluster: an admin-signed change made in the
+    /// file while the daemon was stopped (v6 on v5) is taken after a sync
+    /// with a peer still at v5, then the cluster's v8 (another admin's,
+    /// without it) arrives. The change is set aside as `.unapplied`, as
+    /// when caught up with an up-to-date peer first; #95's carry was for
+    /// unsigned clusters only, and v8 replaced it without a word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signed_offline_edit_taken_on_a_lagging_peer_is_set_aside_when_the_cluster_moved_on() {
+        let dir = temp_dir("signedlag");
+        let path = dir.join("node.json").to_str().unwrap().to_string();
+        let admin = crate::pki::load_or_create(dir.to_str().unwrap(), "admin").unwrap();
+        let signer = crate::signing::Signer::from_material(&admin).unwrap();
+        let sign = |dc: DynamicConfig| crate::signing::sign(&dc, &signer).unwrap();
+        let ran = sign(DynamicConfig { version: 5, changed_by: "admin".into(), ..services(&["api"]) });
+        crate::history::record(&path, &ran);
+        let edit = sign(DynamicConfig { version: 6, changed_by: "admin".into(), ..services(&["api", "edited"]) });
+        let cfg = Config {
+            node_id: "n1".into(),
+            admin_cns: vec!["admin".into()],
+            require_signed_config: true,
+            known_nodes: vec!["10.9.9.9:1".into()],
+            dynamic_config: edit,
+            ..Config::default()
+        };
+        cfg.save(&path).unwrap();
+        let state = crate::state::test_support::tls_state_with(&dir, Config { dynamic_config: ran.clone(), ..cfg }, path.clone());
+        state.edited_offline.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // First sync: a peer still at v5.
+        merge_sync(&state, Some(ran), vec![], vec![], &SyncSource { cn: Some("lagging"), ..Default::default() }).await;
+        assert!(state.caught_up(), "a sync from a peer behind the cluster counts as caught up");
+        let poll = tokio::spawn(run_config_poll_loop(state.clone()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        poll.abort();
+        assert_eq!(state.dynamic_config.read().await.version, 6, "the signed edit taken on the lagging peer's v5");
+
+        // The cluster's v8, signed, made without the edit.
+        let v8 = sign(DynamicConfig { version: 8, changed_by: "admin".into(), ..services(&["api", "b7", "b8"]) });
+        merge_sync(&state, Some(v8), vec![], vec![], &SyncSource { cn: Some("up-to-date"), ..Default::default() }).await;
+        let held = state.dynamic_config.read().await.clone();
+        let file = Config::load(&path).unwrap().dynamic_config;
+        let kept_aside = unapplied_exists(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            names(&held).contains(&"edited".to_string()) || kept_aside,
+            "the signed offline edit is gone: memory v{} {:?}, file v{} {:?}, no .unapplied",
+            held.version, names(&held), file.version, names(&file)
+        );
     }
 }

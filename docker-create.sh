@@ -1,6 +1,7 @@
 #!/bin/bash
 # docker-create.sh [config_dir]: start the stouter container on this host,
-# with the config in config_dir (default /srv/stouter/config).
+# with the config in config_dir (default /srv/stouter/config), from the image
+# STOUTER_IMAGE (default `stouter`, as `docker build -t stouter .` makes it).
 #
 # The config directory is mounted into the container, and so is the
 # config's tlsDir if it lies elsewhere: in the container's own filesystem
@@ -17,14 +18,24 @@ CONFIG="$CONFIG_DIR/stouter.json"
 
 mounts=(-v "$CONFIG_DIR:$CONFIG_DIR")
 tls_dir=$(sed -n 's/.*"tlsDir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG" | head -n 1)
-# A relative tlsDir is the config directory's (the daemon takes it from
-# there), so it is mounted with it, unless it climbs out.
-case "$tls_dir" in
-  '') echo "warning: $CONFIG sets no tlsDir: the daemon won't start (\`stouter check --local\` says why)" >&2 ;;
-  "$CONFIG_DIR" | "$CONFIG_DIR"/*) ;;
-  /*) mkdir -p "$tls_dir" && mounts+=(-v "$tls_dir:$tls_dir") ;;
-  .. | ../* | */.. | */../*) echo "warning: tlsDir '$tls_dir' leaves $CONFIG_DIR, so it is inside the container and lost with it" >&2 ;;
-esac
+# The directory tlsDir resolves to (a relative one from the config
+# directory, as the daemon takes it; `..` and symlinks followed) is mounted
+# if it lies outside the config directory, at that path, and at the path as
+# written too if the daemon will look for it there (a symlink elsewhere). By
+# the text alone, `config/../tls` was mounted nowhere.
+if [[ -z "$tls_dir" ]]; then
+  echo "warning: $CONFIG sets no tlsDir: the daemon won't start (\`stouter check --local\` says why)" >&2
+else
+  case "$tls_dir" in /*) wanted=$tls_dir ;; *) wanted=$CONFIG_DIR/$tls_dir ;; esac
+  mkdir -p "$wanted"
+  resolved=$(cd "$wanted" && pwd -P)
+  config_resolved=$(cd "$CONFIG_DIR" && pwd -P)
+  case "$resolved" in "$config_resolved" | "$config_resolved"/*) ;; *) mounts+=(-v "$resolved:$resolved") ;; esac
+  case "$wanted" in
+    "$CONFIG_DIR" | "$CONFIG_DIR"/* | */.. | */../*) ;;
+    *) [[ "$wanted" == "$resolved" ]] || mounts+=(-v "$resolved:$wanted") ;;
+  esac
+fi
 
 # --stop-timeout 30: stouter's full drain on `docker stop` (Docker's default is 10s).
 docker run -d \
@@ -33,4 +44,4 @@ docker run -d \
     --stop-timeout 30 \
     --network host \
     "${mounts[@]}" \
-    stouter --config "$CONFIG"
+    "${STOUTER_IMAGE:-stouter}" --config "$CONFIG"

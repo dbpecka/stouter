@@ -65,11 +65,39 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// Make sure the daemon can keep its files beside the config file
+/// (`<config>.state`, `<config>.history`, and `<config>.unapplied` for an
+/// edit it can't apply): without them every start looks like a first one,
+/// so a change made in the file while the daemon was stopped would be taken
+/// as what it last ran, at that version, and meet the cluster's config at
+/// it: one or the other lost without a word (the config file itself is
+/// still written, in place). An error saying so if files can't be created
+/// in that directory.
+pub fn check_state_dir(config_path: &str) -> anyhow::Result<()> {
+    let path = std::path::Path::new(config_path);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let probe = dir.join(format!(".{name}.{:016x}.probe", rand::random::<u64>()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "can't create files in {} ({e}): the daemon keeps {name}.state and {name}.history there, and without \
+             them it can't tell a change made in {name} while it was stopped from what it last ran (and could lose \
+             that change, or another node's); make the directory writable for this user",
+            dir.display()
+        )),
+    }
+}
+
 /// This process's incarnation: one above the previous process's (kept in
 /// `{config_path}.state`) and no lower than the current Unix time in
 /// seconds, which also puts it above heartbeats from versions that used the
 /// wall clock directly, or from before the state file existed. Saved back
-/// for the next start. If it can't be saved (a read-only directory), the
+/// for the next start. If it can't be saved (a full disk, say: the daemon
+/// doesn't start where it can't create it, see [`check_state_dir`]), the
 /// clock alone orders restarts, as before.
 pub fn incarnation_for(config_path: &str) -> u64 {
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -539,10 +567,10 @@ pub struct SharedState {
     pub edited_offline: std::sync::atomic::AtomicBool,
     /// Whether a sync with a peer has been merged since this node started.
     pub(crate) synced: std::sync::atomic::AtomicBool,
-    /// The last config change made here (unsigned clusters), until a peer
-    /// is seen holding it: a newer config from a peer that never had it
-    /// would otherwise replace it, and the change be lost without a word
-    /// (see `gossip::carry_own_change`).
+    /// The last config change made (or taken from the file) here, until a
+    /// newer config replaces it: one from a peer that never had it would
+    /// otherwise replace it, and the change be lost without a word (see
+    /// `gossip::carry_own_change`).
     pub(crate) own_change: Mutex<Option<OwnChange>>,
     /// The address of the node that last renewed this node's certificate
     /// (see `renew::ask_for_cert`): asked first next time.
@@ -627,6 +655,9 @@ pub(crate) struct OwnChange {
     pub base: crate::config::DynamicConfig,
     pub made: crate::config::DynamicConfig,
     pub hash: u64,
+    /// A peer's sync digest said it holds `made`: a newer config without it
+    /// may then have been made on it, with the change taken out on purpose.
+    pub held: bool,
 }
 
 impl SharedState {
@@ -1347,6 +1378,35 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The daemon won't start where it can't keep its files beside the
+    /// config file (a directory it can't write to, the file itself
+    /// writable): every start looked like a first one there, and a change
+    /// made in the file while it was stopped was taken at that version,
+    /// to meet the cluster's config at it with one or the other lost.
+    #[cfg(unix)]
+    #[test]
+    fn the_daemon_needs_to_keep_files_beside_its_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("stouter_state_dir_{}_{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("stouter.json");
+        std::fs::write(&config, "{}").unwrap();
+        let config = config.to_str().unwrap();
+        check_state_dir(config).expect("a writable directory");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the probe was left behind");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anyway: nothing to check there.
+        let root = std::fs::write(dir.join("x"), "").is_ok();
+        let refused = check_state_dir(config);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        if !root {
+            let err = refused.expect_err("a read-only directory").to_string();
+            assert!(err.contains("stouter.json.history") && err.contains("make the directory writable"), "{err}");
+        }
+    }
 
     #[test]
     fn a_capped_push_counts_and_adds_as_one() {

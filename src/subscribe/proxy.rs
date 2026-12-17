@@ -61,6 +61,7 @@ pub async fn run_proxy(
     let balancer = http.balancer();
 
     let what = format!("proxy for {service_name}");
+    let http_cap = super::http::ConnectionCap::new(super::http::MAX_HTTP_CONNECTIONS, what.clone());
     let mut backoff = crate::io::AcceptBackoff::default();
     loop {
         // Stop accepting at shutdown; connections already accepted are
@@ -86,7 +87,14 @@ pub async fn run_proxy(
         // Checked per connection so a protocol change in the config applies
         // to new connections without restarting the proxy.
         if service_is_http(&service_name, &state) {
-            tokio::spawn(http.clone().serve_connection(client));
+            // At the cap the connection is closed (dropped) at once.
+            if let Some(admitted) = http_cap.admit() {
+                let serve = http.clone().serve_connection(client);
+                tokio::spawn(async move {
+                    let _admitted = admitted;
+                    serve.await
+                });
+            }
             continue;
         }
 

@@ -478,6 +478,7 @@ async fn main() -> Result<()> {
             // version may fix them, and a node that won't start over one
             // can't receive it.
             cfg.validate_local().map_err(|e| anyhow::anyhow!("{}: {e:#}", cli.config))?;
+            state::check_state_dir(&cli.config)?;
             for unknown in cfg.unknown_settings().into_iter().chain(Config::unknown_nested_settings_in(&cli.config)) {
                 tracing::warn!("{}: {unknown}", cli.config);
             }

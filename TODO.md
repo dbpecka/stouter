@@ -759,7 +759,7 @@ finding below has a failing test or script (kept in the worktrees
 
 ## Medium
 
-- [ ] **112. An offline edit is lost when the node catches up from a peer that is itself behind:**
+- [x] **112. An offline edit is lost when the node catches up from a peer that is itself behind:**
   the edit is taken on the lagging peer's config, that peer's sync digest
   then counts as "held" (`note_peer_holds` clears `own_change`), and the
   cluster's newer config replaces it with no `.unapplied` copy. With
@@ -769,14 +769,16 @@ finding below has a failing test or script (kept in the worktrees
   (control `..._caught_up_with_an_up_to_date_peer_is_set_aside` passes).
   Fix: don't count as caught up (nor as held) while a peer is known to hold
   a higher version; set a dropped signed own edit aside as `.unapplied`.
-- [ ] **113. With a read-only config directory every start is a "first start",** so a CLI
+  Fixed: a peer holding a change made here no longer clears it, only marks it held; the change is kept until a newer config replaces it, and if that one lacks it, a held change (the newer config may have taken it out on purpose) and any in a signed cluster (only an admin can sign it again) are set aside as `.unapplied` with a warning; a change no peer held is made again on top, as before. Signed clusters note changes taken from the file and carry them on the signed adopt path too; a config at the same version that wins the tie counts as replacing it. Tests: the reviewer's two (unsigned and signed), and one that a held change replaced by a config made on it sets nothing aside.
+- [x] **113. With a read-only config directory every start is a "first start",** so a CLI
   change made while the daemon was stopped is taken at the file's version
   (bypassing #31/#51) and lost to the cluster's tie-break, no `.unapplied`:
   the config file still saves (in place), but `<config>.state` and
   `.history` can't be created. Script: `r7-cluster/review7/readonly-dir.sh`.
   Fix: when they can't be written, treat the file's config as an offline
   edit (or refuse to start); warn loudly either way.
-- [ ] **114. The HTTP ports have no header-read timeout and no connection cap:** `serve_http1`
+  Fixed: the daemon doesn't start unless it can create files in its config file's directory (`state::check_state_dir`), saying why: without `.state`, `.history` and `.unapplied` there it can't protect an edit made while it was stopped, nor keep one aside. A test (skipped as root), and by hand: exit 1 with the message, nothing left in the directory.
+- [x] **114. The HTTP ports have no header-read timeout and no connection cap:** `serve_http1`
   sets no hyper timer, so hyper's 30 s `header_read_timeout` is silently
   off; a silent or slow-loris client holds its task, fd and an `in_flight`
   entry forever (test: still connected after 606 s, 50/50 silent clients
@@ -784,7 +786,8 @@ finding below has a failing test or script (kept in the worktrees
   bounds idle ones. Test: `review7_http_port_disconnects_a_client_that_never_finishes_its_headers`.
   Fix: `.timer(TokioTimer::new())` and an explicit header timeout; a
   per-listener connection cap.
-- [ ] **115. A GET on a pooled keep-alive connection the backend just closed gets a 502:**
+  Fixed: `serve_http1` sets hyper's timer and a 30 s `header_read_timeout` (without a timer hyper dropped the timeout; an idle kept-alive connection is now closed after 30 s too), and each HTTP port admits at most 4096 connections (`ConnectionCap`), closing one past that with a warning at most once a minute. Tests: the reviewer's (paused clock), and the cap.
+- [x] **115. A GET on a pooled keep-alive connection the backend just closed gets a 502:**
   hyper-util retries only requests never sent; one written to a reused
   connection that closes first lands in the `Err` branch (http.rs ~435) and
   is never retried, on the same node or another. A race at each backend
@@ -792,19 +795,22 @@ finding below has a failing test or script (kept in the worktrees
   `review7_a_get_on_a_reset_keepalive_isnt_moved_to_another_node`.
   Fix: for idempotent methods with a replayable body, retry such an error
   once on a fresh connection, then the next node.
-- [ ] **116. deploy.sh and docker-create.sh judge `tlsDir` by its text:** `config/../tls`,
+  Fixed: a request whose connection closed (or was reset) before any answer is sent again if idempotent with a replayable body, within the retry budget: once to any node (this one included, on a new connection), then to others; a POST still gets 502. Tests: the reviewer's two, and the POST.
+- [x] **116. deploy.sh and docker-create.sh judge `tlsDir` by its text:** `config/../tls`,
   `config/sub/../../tls`, or a `config/tls` symlink out of the directory are
   neither mounted nor warned about, so the CA lives in the container and the
   next deploy makes a new one no node trusts; `sub/../tls` and
   `../config/tls` are warned about though mounted. Script:
   `r7-ops/review-ops-repro/tlsdir-mounts.sh`. Fix: resolve both paths
   (`realpath -m`, symlinks) before comparing, and mount the resolved one.
-- [ ] **117. Every cluster on a Docker host shares the `stouter:latest` tag:** building for one
+  Fixed: both scripts resolve `tlsDir` (a relative one from the config directory; `..` and symlinks followed, `pwd -P`) and mount the directory it resolves to when it lies outside the config directory, at its own path and, for a symlink elsewhere, at the path as written; nothing is warned about but a missing tlsDir. `tests/e2e/deploy-scripts.sh` (fake docker and ssh; in the e2e workflow) checks every case the reviewer found.
+- [x] **117. Every cluster on a Docker host shares the `stouter:latest` tag:** building for one
   cluster changes what every other gets on its next recreate (`deploy.sh -r`,
   docker-create.sh) and pre-deploy check; the old image loses its tag (no
   rollback). Restarts keep their image. stouter-test and stouter-prod on this
   host share one. Script: `r7-ops/review-ops-repro/shared-tag.sh`. Fix: tag
   per cluster and version (`stouter-<cluster>:<sha>`, `:current`).
+  Fixed: deploy.sh builds `stouter-<cluster>:<commit>` and `:current` (`stouter:` for the default cluster) and runs `:current`; `-r` on a host with only `stouter:latest` takes that for the cluster, once. docker-create.sh runs `STOUTER_IMAGE` (default `stouter`). deploy-scripts.sh checks it; deploy-host.sh checks the container runs its cluster's image.
 
 ## Low
 

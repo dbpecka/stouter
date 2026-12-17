@@ -25,7 +25,7 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::balancer::{Balancer, Pick};
 use super::proxy::{
@@ -341,6 +341,9 @@ impl HttpProxy {
         // A retryable status from an earlier node, returned if no later
         // attempt does better.
         let mut fallback: Option<Outcome> = None;
+        // Whether a connection closed under the request has been retried on
+        // the same node already (see `closed_before_an_answer`).
+        let mut resent_on_close = false;
 
         let outcome = loop {
             if log.tried.len() >= max_attempts {
@@ -433,10 +436,35 @@ impl HttpProxy {
                     metrics::counter!("stouter_http_retries_total", "service" => self.service_name.clone(), "reason" => "connect").increment(1);
                 }
                 Err(e) => {
-                    // The request may have reached the backend: don't retry.
                     debug!("request to node {node_id} for {} failed: {e:?}", self.service_name);
                     log.last_err = Some(e.to_string());
-                    break Outcome::Error(StatusCode::BAD_GATEWAY, "upstream_error");
+                    // The connection closed before any answer, most often a
+                    // pooled one the backend closed as idle just as the
+                    // request went out. An idempotent request is sent again
+                    // (within the retry budget, as it may have arrived):
+                    // once more to any node, this one included (on a new
+                    // connection), then on to others.
+                    let resend = closed_before_an_answer(&e)
+                        && is_idempotent(&parts.method)
+                        && body.is_replayable()
+                        && (!resent_on_close || log.tried.len() < max_attempts)
+                        && self.retry_budget.try_withdraw();
+                    if !resend {
+                        break Outcome::Error(StatusCode::BAD_GATEWAY, "upstream_error");
+                    }
+                    if !resent_on_close {
+                        resent_on_close = true;
+                        log.tried.pop();
+                    }
+                    log.events.push(SpanEvent {
+                        time: SystemTime::now(),
+                        name: "attempt_failed",
+                        attributes: vec![
+                            ("stouter.node", node_id.clone().into()),
+                            ("error.type", "connection_closed".into()),
+                        ],
+                    });
+                    metrics::counter!("stouter_http_retries_total", "service" => self.service_name.clone(), "reason" => "closed").increment(1);
                 }
             }
         };
@@ -568,6 +596,43 @@ fn build_client_with(service_name: &str, state: &Arc<SharedState>, idle: Duratio
 /// Serve HTTP/1.1 (with upgrades) on an accepted client connection until it
 /// closes. Once `shutdown` fires, the connection finishes the request it is
 /// on and then closes; an idle keep-alive connection closes at once.
+/// Longest a client may take to send a request's headers, the first or the
+/// next on a kept-alive connection; past it the connection is closed.
+pub(super) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most connections one HTTP port (a service's own, or `httpListen`) holds
+/// open at once; one past it is closed at once. With
+/// [`HEADER_READ_TIMEOUT`], what idle or trickling clients can hold.
+pub(super) const MAX_HTTP_CONNECTIONS: usize = 4096;
+
+/// The connections an HTTP port holds open, up to a cap.
+pub(super) struct ConnectionCap {
+    open: Arc<tokio::sync::Semaphore>,
+    max: usize,
+    what: String,
+    warned_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl ConnectionCap {
+    pub(super) fn new(max: usize, what: impl Into<String>) -> Self {
+        ConnectionCap { open: Arc::new(tokio::sync::Semaphore::new(max)), max, what: what.into(), warned_at: Default::default() }
+    }
+
+    /// A place for one more connection, held until dropped; `None` at the
+    /// cap (warned of at most once a minute).
+    pub(super) fn admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let admitted = self.open.clone().try_acquire_owned().ok();
+        if admitted.is_none() {
+            let mut warned_at = self.warned_at.lock().unwrap();
+            if warned_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                *warned_at = Some(Instant::now());
+                warn!("{}: {} HTTP connections open; closing new ones until some end", self.what, self.max);
+            }
+        }
+        admitted
+    }
+}
+
 pub(super) async fn serve_http1<S>(
     client: TcpStream,
     service: S,
@@ -577,7 +642,12 @@ where
     S: hyper::service::HttpService<Incoming, ResBody = ProxyBody>,
     S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    // hyper keeps a header-read timeout only with a timer: without one, a
+    // client that never finishes its request headers (or sends nothing)
+    // would hold its connection, task and drain entry for ever.
     let conn = http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
         .serve_connection(TokioIo::new(client), service)
         .with_upgrades();
     tokio::pin!(conn);
@@ -696,6 +766,29 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 /// Methods that are safe to send twice (RFC 9110 §9.2.2).
+/// Whether `e` says the connection closed (or was reset) before the backend
+/// answered anything: a request on it may be sent again, if idempotent.
+fn closed_before_an_answer(e: &hyper_util::client::legacy::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(err) = source {
+        if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_incomplete_message() {
+                return true;
+            }
+        }
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        source = err.source();
+    }
+    false
+}
+
 fn is_idempotent(method: &Method) -> bool {
     matches!(
         *method,
@@ -1644,5 +1737,239 @@ mod tests {
         let tc = TraceContext::new_root(true);
         let h = headers(&[("traceparent", &tc.to_header())]);
         assert_eq!(TraceContext::from_headers(&h), Some(tc));
+    }
+
+    // -----------------------------------------------------------------------
+    // Seventh review repros (data plane, HTTP proxy). Each asserts the
+    // correct behaviour, so it fails while the bug is there.
+    // -----------------------------------------------------------------------
+
+    /// A node stand-in (node + backend in one) whose answers follow
+    /// `script(request number on this tunnel, request number at the node)`:
+    /// `Some((delay, status))` answers with a keep-alive response after
+    /// `delay`; `None` drops the tunnel without answering (what a backend
+    /// closing an idle keep-alive connection looks like to a request that
+    /// raced it).
+    type Script = Arc<dyn Fn(usize, usize) -> Option<(Duration, u16)> + Send + Sync>;
+
+    async fn scripted_node(dir: &std::path::Path, id: &str, script: Script) -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let node = crate::state::test_support::tls_state(dir, id);
+        let total = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { return };
+                crate::io::configure_stream(&tcp);
+                let (node, script, total) = (node.clone(), script.clone(), total.clone());
+                tokio::spawn(async move {
+                    let Ok(mut stream) = node.tls_accept(tcp).await else { return };
+                    let Ok(crate::gossip::messages::Message::TunnelRequest { .. }) =
+                        crate::gossip::recv_message(&mut stream).await
+                    else {
+                        return;
+                    };
+                    stream.write_all(&[0]).await.unwrap();
+                    let mut buf = vec![0; 8192];
+                    let (mut got, mut on_conn) = (0, 0);
+                    loop {
+                        match stream.read(&mut buf[got..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got += n,
+                        }
+                        if buf[..got].windows(4).any(|w| w == b"\r\n\r\n") {
+                            got = 0;
+                            let at_node = total.fetch_add(1, Ordering::SeqCst);
+                            let Some((delay, status)) = script(on_conn, at_node) else { return };
+                            on_conn += 1;
+                            tokio::time::sleep(delay).await;
+                            let resp = format!("HTTP/1.1 {status} X\r\ncontent-length: 2\r\n\r\nok");
+                            if stream.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// A subscriber for `service` hosted on `nodes` (id, addr), each
+    /// instance with `max_connections`.
+    async fn subscriber_of(dir: &std::path::Path, service: &str, nodes: &[(&str, String)], max_connections: Option<u32>) -> Arc<SharedState> {
+        let services: Vec<_> = nodes
+            .iter()
+            .map(|(id, _)| serde_json::json!({"name": service, "nodeId": id, "nodePort": 80, "protocol": "http", "maxConnections": max_connections}))
+            .collect();
+        let cfg = crate::config::Config {
+            node_id: "sub".into(),
+            mode: crate::config::Mode::Subscribe,
+            dynamic_config: serde_json::from_value(serde_json::json!({
+                "version": 1, "serviceGroups": [{"name": "g", "services": services}],
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let sub = crate::state::test_support::tls_state_with(dir, cfg, String::new());
+        sub.update_known_nodes(|kn| {
+            for (id, addr) in nodes {
+                kn.insert(
+                    id.to_string(),
+                    crate::config::NodeInfo { id: id.to_string(), addr: addr.clone(), last_seen: Some(Instant::now()), ..Default::default() },
+                );
+            }
+        })
+        .await;
+        sub.rebuild_service_index().await;
+        sub
+    }
+
+    /// An HTTP port holds at most so many connections; one past the cap is
+    /// refused until one ends.
+    #[test]
+    fn an_http_port_holds_only_so_many_connections() {
+        let cap = ConnectionCap::new(2, "test");
+        let (first, second) = (cap.admit(), cap.admit());
+        assert!(first.is_some() && second.is_some());
+        assert!(cap.admit().is_none(), "a third connection was admitted");
+        drop(first);
+        assert!(cap.admit().is_some(), "a place freed wasn't taken up");
+    }
+
+    /// The HTTP ports (a service's own and `httpListen`, both through
+    /// `serve_http1`) close a connection whose request headers don't arrive
+    /// within HEADER_READ_TIMEOUT: a slow-loris client (request line, then a
+    /// header byte every 5 s) and clients that send nothing. Without a timer
+    /// on the builder hyper dropped its timeout, and they were all still
+    /// connected, each holding a task and a drain entry, after 10 minutes.
+    #[tokio::test(start_paused = true)]
+    async fn an_http_port_disconnects_a_client_that_never_finishes_its_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = SharedState::new(
+            crate::config::Config::default(),
+            String::new(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        );
+        let proxy = HttpProxy::new("api".into(), state.clone(), Arc::new(Balancer::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // As `run_proxy` / `run_http_listener` do: one task each.
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(proxy.clone().serve_connection(tcp));
+            }
+        });
+        // 50 clients that connect and send nothing.
+        let mut silent = Vec::new();
+        for _ in 0..50 {
+            silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let mut loris = tokio::net::TcpStream::connect(addr).await.unwrap();
+        loris.write_all(b"GET / HTTP/1.1\r\nx-a: ").await.unwrap();
+        let started = tokio::time::Instant::now();
+        let mut closed_after = None;
+        let mut buf = [0u8; 512];
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let wrote = loris.write_all(b"a").await;
+            let read = tokio::time::timeout(Duration::from_millis(50), loris.read(&mut buf)).await;
+            // EOF, a reset, or any answer (such as 408) ends it.
+            if wrote.is_err() || matches!(read, Ok(Ok(_)) | Ok(Err(_))) {
+                closed_after = Some(started.elapsed());
+                break;
+            }
+        }
+        let held = state.in_flight.current();
+        let mut silent_open = 0;
+        for s in &mut silent {
+            if tokio::time::timeout(Duration::from_millis(10), s.read(&mut buf)).await.is_err() {
+                silent_open += 1;
+            }
+        }
+        assert!(
+            closed_after.is_some_and(|d| d <= Duration::from_secs(60)),
+            "a client trickling its request headers is still connected after {:?} (no header-read timeout); {silent_open}/50 silent clients open, {held} connections in flight",
+            started.elapsed()
+        );
+        assert_eq!(silent_open, 0, "clients that never sent a request are still connected after 10 min");
+    }
+
+    /// A GET on a pooled keep-alive connection that the far side closes
+    /// without answering (as when a backend's keep-alive timeout races the
+    /// request) is sent again, on a new connection to the only node; a POST
+    /// isn't (it may have been acted on). The GET answered 502
+    /// `upstream_error`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_get_on_a_pooled_connection_closed_by_the_far_side_is_sent_again() {
+        let dir = std::env::temp_dir().join(format!("stouter_r7_keepalive_{}_{}", std::process::id(), rand::random::<u64>()));
+        // Every tunnel answers its first request, then closes (without an
+        // answer) when the next request arrives on it.
+        let script: Script = Arc::new(|on_conn, _| (on_conn == 0).then_some((Duration::ZERO, 200)));
+        let addr = scripted_node(&dir, "n1", script).await;
+        let sub = subscriber_of(&dir, "api", &[("n1", addr)], None).await;
+        let proxy = HttpProxy::new("api".into(), sub.clone(), Arc::new(Balancer::new()));
+        assert_eq!(get_through(proxy.clone()).await, 200, "first request, on a new connection");
+        // The connection is now pooled; the next GET is sent on it.
+        let second = get_with_error(proxy.clone()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(second.0, 200, "an idempotent GET whose pooled connection was closed by the far side got {second:?} instead of a retry");
+
+        let dir = std::env::temp_dir().join(format!("stouter_keepalive_post_{}_{}", std::process::id(), rand::random::<u64>()));
+        let addr = scripted_node(&dir, "n1", Arc::new(|on_conn, _| (on_conn == 0).then_some((Duration::ZERO, 200)))).await;
+        let sub = subscriber_of(&dir, "api", &[("n1", addr)], None).await;
+        let proxy = HttpProxy::new("api".into(), sub.clone(), Arc::new(Balancer::new()));
+        assert_eq!(request_with_error(proxy.clone(), "POST").await.0, 200);
+        let second = request_with_error(proxy.clone(), "POST").await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(second, (502, Some("upstream_error".into())), "a POST was sent again");
+    }
+
+    /// With two nodes, `a`'s pooled connection closed under a GET and `b`
+    /// healthy, the GET is answered (by either). It answered 502.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_get_on_a_closed_keepalive_is_answered_with_another_node_up() {
+        let dir = std::env::temp_dir().join(format!("stouter_r7_keepalive2_{}_{}", std::process::id(), rand::random::<u64>()));
+        let a = scripted_node(&dir, "a", Arc::new(|on_conn, _| (on_conn == 0).then_some((Duration::ZERO, 200)))).await;
+        let b = scripted_node(&dir, "b", Arc::new(|_, _| Some((Duration::ZERO, 200)))).await;
+        let sub = subscriber_of(&dir, "api", &[("a", a), ("b", b)], None).await;
+        let proxy = HttpProxy::new("api".into(), sub.clone(), Arc::new(Balancer::new()));
+        // Round robin: a pooled connection to `a`, then one to `b`.
+        assert_eq!(get_through(proxy.clone()).await, 200);
+        assert_eq!(get_through(proxy.clone()).await, 200);
+        // `a`'s turn again, on its pooled connection, which closes under it.
+        let third = get_with_error(proxy.clone()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(third.0, 200, "a GET whose pooled connection to a was closed, with b healthy, got {third:?}");
+    }
+
+    /// One GET through `proxy`: the status and any `x-stouter-error`.
+    async fn get_with_error(proxy: Arc<HttpProxy>) -> (u16, Option<String>) {
+        request_with_error(proxy, "GET").await
+    }
+
+    /// One `method` request (no body) through `proxy`: the status and any
+    /// `x-stouter-error`.
+    async fn request_with_error(proxy: Arc<HttpProxy>, method: &str) -> (u16, Option<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            proxy.serve_connection(tcp).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(format!("{method} / HTTP/1.1\r\nhost: api\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        let status = response.get(9..12).and_then(|code| code.parse().ok()).unwrap_or(0);
+        let error = response
+            .lines()
+            .find_map(|l| l.strip_prefix("x-stouter-error: "))
+            .map(str::to_string);
+        (status, error)
     }
 }

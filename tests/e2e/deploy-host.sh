@@ -8,14 +8,15 @@
 #
 # Needs ssh to the host without a password prompt (keys), and sudo and
 # Docker there. deploy.sh builds the image on the host (minutes), unless
-# RESTART_ONLY=1: then stouter:latest must be there already. SUDO_PASS is
+# RESTART_ONLY=1: then the cluster's image (stouter-$CLUSTER:current; CLUSTER
+# defaults to e2e<pid>), or stouter:latest, must be there already. SUDO_PASS is
 # the host's sudo password, if sudo asks for one. Without RESTART_ONLY,
 # deploy.sh also installs the binary at /usr/local/bin/stouter on the host.
 DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$DIR/../.." && pwd)
 source "$DIR/common.sh"
 HOST=${1:-$(id -un)@localhost}
-CLUSTER=e2e$$
+CLUSTER=${CLUSTER:-e2e$$}
 REMOTE=/srv/stouter/$CLUSTER
 TLS=/srv/stouter/$CLUSTER-tls
 CONTAINER=stouter-$CLUSTER
@@ -46,10 +47,13 @@ running() { on_host "docker ps --filter name=^$CONTAINER\$ --format '{{.Status}}
 answers() {
   on_host "docker exec $CONTAINER stouter --config $REMOTE/config/stouter.json status" | grep -q 'running (node mode)'
 }
+# Each cluster runs an image of its own (not one every cluster shares).
+runs_own_image() { [[ "$(on_host "docker inspect -f '{{.Config.Image}}' $CONTAINER")" == "stouter-$CLUSTER:current" ]]; }
 ca_hash() { on_host "cat $TLS/ca.crt" | sha256sum | cut -d' ' -f1; }
 
 if deploy; then pass "deploy.sh deploys"; else fail "deploy.sh deploys"; cat "$WORK/deploy.log"; finish; fi
 check "the container runs" running
+check "the container runs the cluster's own image" runs_own_image
 check "the daemon answers" wait_for 30 answers
 check "the config is in place" on_host "test -f $REMOTE/config/stouter.json"
 check "the CA is on the host, outside the container" wait_for 10 on_host "test -f $TLS/ca.crt"

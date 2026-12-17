@@ -1,4 +1,5 @@
-# End to end: caps, multi-host, revocation, policies, history, renewal.
+# End to end: caps, multi-host, revocation, policies, history, renewal, and
+# the deploy scripts (against fake docker and ssh).
 # Built once; each script runs in its own container (its own loopback, so
 # they run side by side without their ports meeting).
 when:
@@ -17,6 +18,12 @@ steps:
       CARGO_TERM_COLOR: always
     commands:
       - cargo build --locked
+
+  - name: deploy-scripts
+    image: rust:1-bookworm
+    depends_on: []
+    commands:
+      - tests/e2e/deploy-scripts.sh
 
   - name: caps
     image: rust:1-bookworm

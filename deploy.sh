@@ -76,7 +76,16 @@ else
   REMOTE_DIR="/srv/stouter/$CLUSTER"
   CONTAINER_NAME="stouter-$CLUSTER"
 fi
-IMAGE_TAG="stouter:latest"
+# The cluster's own image: building for one cluster mustn't change what
+# another on the same host gets the next time its container is made. Each
+# build is also kept under its version (to go back to: `docker tag
+# stouter-<cluster>:<version> stouter-<cluster>:current`, then `-r`).
+if [[ "$CLUSTER" == "default" ]]; then
+  IMAGE="stouter"
+else
+  IMAGE="stouter-$CLUSTER"
+fi
+IMAGE_TAG="$IMAGE:current"
 
 debug "REMOTE_HOST=$REMOTE_HOST"
 debug "CLUSTER=$CLUSTER"
@@ -84,6 +93,33 @@ debug "REMOTE_DIR=$REMOTE_DIR"
 debug "CONTAINER_NAME=$CONTAINER_NAME"
 debug "CONFIG_FILE=${CONFIG_FILE:-<none>}"
 debug "RESTART_ONLY=$RESTART_ONLY"
+
+# Sets the positional parameters to the bind mounts the container needs (on
+# the host, as root): the config directory, and the directory the config's
+# tlsDir resolves to (`..` and symlinks followed) if that lies outside it,
+# at that path, and at the path as written too if the daemon will look for
+# it there (a symlink outside the config directory). By the text alone, a
+# tlsDir such as `config/../tls` was mounted nowhere, so its CA lived in the
+# container and the next deploy made a new one no node trusts. Expects D
+# (the cluster's directory), RO (":ro" or "") and CREATE ("yes" to create
+# the directory, "no" to mount it only if it exists).
+TLS_MOUNTS='
+  C="$D/config"
+  set -- -v "$C:$C$RO"
+  TLS_DIR=$(sed -n "s/.*\"tlsDir\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$C/stouter.json" | head -n 1)
+  if [ -z "$TLS_DIR" ]; then
+    [ "$CREATE" = no ] || echo "warning: the config sets no tlsDir: the daemon will not start" >&2
+  else
+    case "$TLS_DIR" in /*) T=$TLS_DIR ;; *) T=$C/$TLS_DIR ;; esac
+    [ "$CREATE" = no ] || mkdir -p "$T"
+    if [ -d "$T" ]; then
+      R=$(cd "$T" && pwd -P)
+      CR=$(cd "$C" && pwd -P)
+      case "$R" in "$CR" | "$CR"/*) ;; *) set -- "$@" -v "$R:$R$RO" ;; esac
+      case "$T" in "$C" | "$C"/* | */.. | */../*) ;; *) [ "$T" = "$R" ] || set -- "$@" -v "$R:$T$RO" ;; esac
+    fi
+  fi
+'
 
 # Prompt for the sudo password once. It reaches sudo on stdin, never on a
 # command line, where `ps` (on either host) and shell history would show it.
@@ -119,12 +155,15 @@ if [[ "$RESTART_ONLY" == false ]]; then
     debug "Staging the files git tracks"
     TREE=$(git stash create 2>/dev/null || true)
     git archive --format=tar "${TREE:-HEAD}" | tar -xf - -C "$STAGE"
+    # The commit, or the working tree's own (stash) commit if it differs.
+    VERSION=$(git rev-parse --short "${TREE:-HEAD}")
   else
     # Only what the image is built from (see the Dockerfile): anything
     # else here, a directory of certificates included, stays here.
     echo "warning: not a git checkout: uploading only what the image is built from (Cargo.toml, Cargo.lock, Dockerfile, src/)" >&2
     cp Cargo.toml Cargo.lock Dockerfile "$STAGE/"
     cp -R src "$STAGE/src"
+    VERSION=$(date -u +%Y%m%d%H%M%S)
   fi
   # A loop rather than `mapfile`, which macOS's bash (3.2) doesn't have.
   SOURCES=()
@@ -154,12 +193,15 @@ else
 fi
 
 if [[ "$RESTART_ONLY" == false ]]; then
-  echo "==> Building Docker image on remote"
-  debug "Running: docker build -t stouter:latest in $REMOTE_DIR/build"
-  remote_sudo "cd $RD/build && docker build -t stouter:latest ."
+  echo "==> Building Docker image $IMAGE:$VERSION on remote"
+  debug "Running: docker build -t $IMAGE:$VERSION -t $IMAGE_TAG in $REMOTE_DIR/build"
+  remote_sudo "cd $RD/build && docker build -t $IMAGE:$VERSION -t $IMAGE_TAG ."
   debug "Docker build complete"
 else
   debug "Restart-only mode, skipping build"
+  # Hosts deployed to before clusters had images of their own have only
+  # stouter:latest: the cluster takes that, once.
+  remote_sudo "docker image inspect $IMAGE_TAG >/dev/null 2>&1 || ! docker image inspect stouter:latest >/dev/null 2>&1 || docker tag stouter:latest $IMAGE_TAG" || true
 fi
 
 # The daemon refuses to start with some mistakes in its own settings (no
@@ -178,13 +220,8 @@ if [[ "$CHECK_HELP" == *--local* ]]; then
   # With its tlsDir too (read-only), as the daemon will have it: an
   # incomplete set of certificates would stop it as surely as a bad config.
   if ! remote_sudo "
-    D=$RD
-    set -- -v \"\$D/config:\$D/config:ro\"
-    TLS_DIR=\$(sed -n 's/.*\"tlsDir\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"\$D/config/stouter.json\" | head -n 1)
-    case \"\$TLS_DIR\" in
-      \"\$D/config\" | \"\$D/config\"/*) ;;
-      /*) if [ -d \"\$TLS_DIR\" ]; then set -- \"\$@\" -v \"\$TLS_DIR:\$TLS_DIR:ro\"; fi ;;
-    esac
+    D=$RD RO=:ro CREATE=no
+    $TLS_MOUNTS
     docker run --rm --network none \"\$@\" $IMAGE_TAG --config \"\$D/config/stouter.json\" check --local
   "; then
     echo "error: the new daemon would not start with $REMOTE_DIR/config/stouter.json (see above): the running container is left as it is" >&2
@@ -209,22 +246,15 @@ debug "Starting new container: $CONTAINER_NAME (--network host, config=$REMOTE_D
 # every node's certificates) would live only in the container, and the next
 # deploy, replacing the container, would make a new CA no other node trusts.
 remote_sudo "
-  D=$RD
-  set -- -v \"\$D/config:\$D/config\"
-  TLS_DIR=\$(sed -n 's/.*\"tlsDir\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"\$D/config/stouter.json\" | head -n 1)
-  case \"\$TLS_DIR\" in
-    '') echo \"warning: the config sets no tlsDir: the daemon will not start\" >&2 ;;
-    \"\$D/config\" | \"\$D/config\"/*) ;;
-    /*) mkdir -p \"\$TLS_DIR\" && set -- \"\$@\" -v \"\$TLS_DIR:\$TLS_DIR\" ;;
-    .. | ../* | */.. | */../*) echo \"warning: tlsDir '\$TLS_DIR' leaves the config directory, so it is inside the container and lost when it is replaced\" >&2 ;;
-  esac
+  D=$RD RO= CREATE=yes
+  $TLS_MOUNTS
   docker run -d \
     --name $CONTAINER_NAME \
     --restart unless-stopped \
     --stop-timeout 30 \
     --network host \
     \"\$@\" \
-    stouter:latest \
+    $IMAGE_TAG \
     --config \"\$D/config/stouter.json\"
 "
 

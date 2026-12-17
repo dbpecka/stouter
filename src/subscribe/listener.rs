@@ -37,6 +37,7 @@ pub(super) async fn run_http_listener(
     info!("HTTP listener on {bound} (route by URL host or Host header)");
 
     let mut backoff = crate::io::AcceptBackoff::default();
+    let cap = super::http::ConnectionCap::new(super::http::MAX_HTTP_CONNECTIONS, "httpListen");
     loop {
         // A failed accept (such as no file descriptors left) is waited out:
         // nothing would start this listener again.
@@ -56,12 +57,15 @@ pub(super) async fn run_http_listener(
             _ = state.shutdown.cancelled() => return Ok(()),
         };
         client.set_nodelay(true).ok();
+        // At the cap the connection is closed (dropped) at once.
+        let Some(admitted) = cap.admit() else { continue };
         let in_flight = state.in_flight.track();
         let shutdown = state.shutdown.clone();
         let state = state.clone();
         let proxies = proxies.clone();
         tokio::spawn(async move {
             let _in_flight = in_flight;
+            let _admitted = admitted;
             let service = service_fn(move |req| {
                 let state = state.clone();
                 let proxies = proxies.clone();

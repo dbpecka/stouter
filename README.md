@@ -104,6 +104,12 @@ started, which is how one joins with its services) is such an edit too.
 With `requireSignedConfig`, only a signed change (the CLI's, with an admin
 certificate) is taken, and an edit not in the newer config is kept aside
 (it needs an admin to sign it again); a hand edit isn't taken at all.
+A change taken while the node had caught up only with a peer that was
+itself behind is kept aside too if a newer config from the cluster lacks
+it once that peer held it (the newer config may have taken it out on
+purpose, so it isn't made again). All this needs the files the daemon
+keeps beside its config file, so it doesn't start unless it can create
+files in that directory.
 
 CLI commands that change the local file (`init`, `service add` without
 `--remote`, and so on) refuse a file they can't parse instead of starting
@@ -505,7 +511,16 @@ itself): in the container's own filesystem, the CA node's CA would be
 replaced with the container, and no other node would trust the new one.
 `deploy.sh` and `docker-create.sh [config dir]` mount the config's `tlsDir`
 when it lies outside the config directory (a relative `tlsDir` is taken
-from the config file's directory). It also takes only cluster names of
+from the config file's directory; `..` and symlinks are followed, so
+`config/../tls`, or a `config/tls` symlink to another disk, is mounted
+too). `deploy.sh` builds each cluster an image of its own,
+`stouter-<cluster>:current` (`stouter:current` for the default cluster),
+also kept as `stouter-<cluster>:<commit>`, so building for one cluster
+doesn't change what another on the same host runs when its container is
+next made; to go back to an earlier build, `docker tag` it `:current` and
+deploy with `-r`. (On a host deployed to before, `-r` takes `stouter:latest`
+for a cluster with no image yet.) `docker-create.sh` runs the image
+`STOUTER_IMAGE` (default `stouter`). `deploy.sh` also takes only cluster names of
 letters, digits, `-` and `_` (they become remote paths), but not `build`
 or `config` (the default
 cluster's own directories), and uploads the repository it is in, wherever
@@ -542,12 +557,13 @@ non-zero on a failure (`KEEP_LOGS=1` keeps the logs of a failed run):
 | `history.sh BINARY` | Changes through one daemon are recorded with what changed, on both nodes; `config rollback` puts a version back as a newer one that reaches the other node | |
 | `revoke.sh BINARY` | `cert revoke --node` through one daemon reaches the others: every node forgets the node and refuses it; `cert unrevoke` lets it back | |
 | `multihost.sh BINARY` | Nodes on separate hosts (network namespaces), all bound to `0.0.0.0`, find each other's real addresses and tunnel | root, iproute2, python3, curl |
-| `docker-stop.sh` | `docker stop` on stouter as a container's PID 1: it leaves, drains and exits 0 within seconds | Docker, the `stouter:latest` image |
+| `docker-stop.sh` | `docker stop` on stouter as a container's PID 1: it leaves, drains and exits 0 within seconds | Docker, an image of stouter (`IMAGE`, default `stouter:latest`) |
+| `deploy-scripts.sh` | `deploy.sh` and `docker-create.sh` against fake Docker and ssh: `tlsDir` mounted however it's written (`..`, symlinks), each cluster on its own image | bash, coreutils |
 | `deploy-host.sh [user@host]` | `deploy.sh` against a real host: the container runs and answers, a redeploy keeps the CA, a config the daemon can't start with fails the deploy before the running container is touched, one it can't stay up with fails it after | ssh with keys, sudo and Docker on the host |
 
 CI runs on Woodpecker (`.woodpecker/`, at https://wp.pecka.cloud): clippy
 and the tests on Linux, a build check with Rust 1.88 (the Docker image's),
-and all eight scripts, `deploy-host.sh` over ssh from a container running
+and all nine scripts, `deploy-host.sh` over ssh from a container running
 its own Docker to itself (`multihost.sh` and the Docker scripts run
 privileged, so the repo is trusted there). GitHub Actions
 (`.github/workflows/ci.yml`) runs the tests on macOS and Windows, and
@@ -815,7 +831,12 @@ to make subscribers proxy it as HTTP/1.1 instead of a byte stream:
     (GET, HEAD, OPTIONS, PUT, DELETE, TRACE). These retries are capped by a
     per-service budget of about 20% of request volume plus a burst of 20, so
     they can't multiply load on a failing service. If every attempt fails, the
-    client gets the last real backend response.
+    client gets the last real backend response;
+  - when the connection closes (or is reset) before the node answers, as a
+    pooled one does when the backend's keep-alive timeout runs out just as
+    the request is sent: for idempotent methods only, within the same
+    budget, once more to any node (this one too, on a new connection), then
+    to others (`reason="closed"`).
 
   Bodies with a declared length up to 64 KiB are buffered so they can be
   re-sent; larger or chunked bodies are streamed and sent only once.
@@ -825,6 +846,10 @@ to make subscribers proxy it as HTTP/1.1 instead of a byte stream:
   `502 no_backend_reachable`, `503 circuit_open` (`maxConnections` then caps
   in-flight requests), `504 timeout`.
 - **WebSocket and other upgrades** are passed through.
+- **Client connections:** a client has 30 s to send a request's headers,
+  the first or the next on a kept-alive connection (so an idle one is closed
+  after 30 s); each HTTP port (a service's own, or `httpListen`) holds at
+  most 4096 connections, closing new ones past that.
 - **Tracing:** W3C `traceparent` is propagated (with a new span id per hop),
   or started when absent. With a `tracing` section in the daemon's config,
   each request is also exported as an OpenTelemetry span:
