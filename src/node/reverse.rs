@@ -77,12 +77,13 @@ pub async fn run_reverse_pool_loop(state: Arc<SharedState>) {
 /// subscribers' traffic. (A cluster of only subscribers and NAT'd nodes still
 /// works.)
 fn relay_candidates<'a>(
-    known: &'a HashMap<String, crate::config::NodeInfo>,
+    known: &'a HashMap<String, std::sync::Arc<crate::config::NodeInfo>>,
     own_id: &str,
     now: std::time::Instant,
 ) -> Vec<(&'a str, &'a str)> {
     let reachable: Vec<&crate::config::NodeInfo> = known
         .values()
+        .map(|n| &**n)
         .filter(|n| n.relay.is_none() && !n.addr.is_empty() && n.id != own_id)
         .filter(|n| crate::state::node_is_live(n, now))
         .collect();
@@ -304,8 +305,8 @@ mod tests {
             subscriber,
             ..Default::default()
         };
-        let mut known: HashMap<String, crate::config::NodeInfo> =
-            [node("n1", false), node("n2", false), node("laptop", true)].into_iter().map(|n| (n.id.clone(), n)).collect();
+        let mut known: HashMap<String, std::sync::Arc<crate::config::NodeInfo>> =
+            [node("n1", false), node("n2", false), node("laptop", true)].into_iter().map(|n| (n.id.clone(), std::sync::Arc::new(n))).collect();
         let mut ids: Vec<&str> = relay_candidates(&known, "nat", now).into_iter().map(|(id, _)| id).collect();
         ids.sort();
         assert_eq!(ids, ["n1", "n2"]);

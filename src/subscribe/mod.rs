@@ -366,7 +366,7 @@ fn proxied_nodes(
 fn nodes_to_unpool(
     prev_nodes: &HashSet<String>,
     prev_relays: &HashMap<String, String>,
-    nodes: &HashMap<String, crate::config::NodeInfo>,
+    nodes: &HashMap<String, std::sync::Arc<crate::config::NodeInfo>>,
     relays_now: &HashMap<String, String>,
 ) -> HashSet<String> {
     let gone: HashSet<&str> = prev_nodes.iter().map(String::as_str).filter(|id| !nodes.contains_key(*id)).collect();
@@ -616,8 +616,8 @@ mod tests {
         let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
             pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
         };
-        let known = |list: &[&str]| -> HashMap<String, crate::config::NodeInfo> {
-            list.iter().map(|id| (id.to_string(), crate::config::NodeInfo { id: id.to_string(), ..Default::default() })).collect()
+        let known = |list: &[&str]| -> HashMap<String, std::sync::Arc<crate::config::NodeInfo>> {
+            list.iter().map(|id| (id.to_string(), std::sync::Arc::new(crate::config::NodeInfo { id: id.to_string(), ..Default::default() }))).collect()
         };
         let before = ids(&["a", "r1", "r2", "x", "y"]);
         let relays_before = map(&[("x", "r1"), ("y", "r2")]);

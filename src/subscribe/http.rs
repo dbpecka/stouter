@@ -981,7 +981,7 @@ impl tower_service::Service<Uri> for TunnelConnector {
                 .known_nodes
                 .load()
                 .get(&node_id)
-                .cloned()
+                .map(|n| (**n).clone())
                 .or_else(|| own_node(&state).filter(|own| own.id == node_id))
                 .ok_or_else(|| format!("unknown node {node_id}"))?;
             let tunnel = match &setup {

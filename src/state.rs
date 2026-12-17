@@ -436,13 +436,14 @@ pub struct SharedState {
     /// file saying something else means an edit nobody applied, which a
     /// write must not silently overwrite (see `gossip::persist_state_with`).
     pub(crate) file_config: Mutex<Option<String>>,
-    pub known_nodes: ArcSwap<HashMap<String, NodeInfo>>,
+    pub known_nodes: ArcSwap<HashMap<String, Arc<NodeInfo>>>,
     known_nodes_write: tokio::sync::Mutex<()>,
     pub service_index: ArcSwap<HashMap<(String, String), Service>>,
-    /// The same instances by service name: (node id, instance), so that
-    /// finding a service's backends, per request, looks at its own
-    /// instances only, not at every one in the cluster.
-    pub instances_by_service: ArcSwap<HashMap<String, Vec<(String, Service)>>>,
+    /// The same instances by service name, sorted by node id, as backends
+    /// take them: finding a service's backends, per request, looks at its
+    /// own instances only, not at every one in the cluster, and copies
+    /// nothing of them but pointers.
+    pub instances_by_service: ArcSwap<HashMap<String, Vec<Instance>>>,
     /// Routes per service name, in evaluation order. Rebuilt with
     /// `service_index` so request handling never takes the config lock.
     pub routes: ArcSwap<HashMap<String, Vec<Route>>>,
@@ -817,10 +818,10 @@ impl SharedState {
         let revoked = |n: &NodeInfo| {
             revocations.name_revoked(&n.id) || n.signed.as_ref().is_some_and(|s| revocations.cert_hex_revoked(&s.cert))
         };
-        if !self.known_nodes.load().values().any(revoked) {
+        if !self.known_nodes.load().values().any(|n| revoked(n)) {
             return;
         }
-        let gone: Vec<NodeInfo> = self
+        let gone: Vec<Arc<NodeInfo>> = self
             .update_known_nodes(|kn| {
                 let ids: Vec<String> = kn.values().filter(|n| revoked(n)).map(|n| n.id.clone()).collect();
                 ids.iter().filter_map(|id| kn.remove(id)).collect()
@@ -1175,23 +1176,107 @@ impl SharedState {
         ids
     }
 
+    /// Change the known nodes. The map is copied, and stored, only if `f`
+    /// changes something, and then only the nodes it changes are: a sync
+    /// that changes nothing (most of them, in a settled cluster) costs no
+    /// copy of a map every peer's sync would otherwise copy whole.
     pub async fn update_known_nodes<F, R>(&self, f: F) -> R
     where
-        F: FnOnce(&mut HashMap<String, NodeInfo>) -> R,
+        F: FnOnce(&mut KnownNodes) -> R,
     {
         let _guard = self.known_nodes_write.lock().await;
-        let mut map = (*self.known_nodes.load_full()).clone();
-        let result = f(&mut map);
-        self.known_nodes.store(Arc::new(map));
+        let mut nodes = KnownNodes { map: self.known_nodes.load_full(), changed: false };
+        let result = f(&mut nodes);
+        if nodes.changed {
+            self.known_nodes.store(nodes.map);
+        }
         result
     }
 }
 
-/// `index`'s instances by service name, as (node id, instance).
-fn by_service(index: &HashMap<(String, String), Service>) -> HashMap<String, Vec<(String, Service)>> {
-    let mut by_service: HashMap<String, Vec<(String, Service)>> = HashMap::new();
+/// The known nodes, as [`SharedState::update_known_nodes`] changes them:
+/// read through `Deref`; the map (and a node) is copied on the first change
+/// to it, through the methods here.
+pub struct KnownNodes {
+    map: Arc<HashMap<String, Arc<NodeInfo>>>,
+    changed: bool,
+}
+
+impl std::ops::Deref for KnownNodes {
+    type Target = HashMap<String, Arc<NodeInfo>>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl KnownNodes {
+    fn map_mut(&mut self) -> &mut HashMap<String, Arc<NodeInfo>> {
+        self.changed = true;
+        Arc::make_mut(&mut self.map)
+    }
+
+    /// The node `id`, to change: copied (it and the map) unless this call
+    /// already did.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut NodeInfo> {
+        if !self.map.contains_key(id) {
+            return None;
+        }
+        self.map_mut().get_mut(id).map(Arc::make_mut)
+    }
+
+    pub fn insert(&mut self, id: String, node: NodeInfo) -> Option<Arc<NodeInfo>> {
+        self.map_mut().insert(id, Arc::new(node))
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<Arc<NodeInfo>> {
+        if !self.map.contains_key(id) {
+            return None;
+        }
+        self.map_mut().remove(id)
+    }
+
+    /// Keep only the nodes `keep` says to; the map is copied only if one goes.
+    pub fn retain(&mut self, mut keep: impl FnMut(&String, &NodeInfo) -> bool) {
+        let gone: Vec<String> = self.map.iter().filter(|(id, node)| !keep(id, node)).map(|(id, _)| id.clone()).collect();
+        if !gone.is_empty() {
+            let map = self.map_mut();
+            for id in gone {
+                map.remove(&id);
+            }
+        }
+    }
+}
+
+/// An instance of a service, as a backend takes it (see
+/// `subscribe::proxy::service_backends`).
+#[derive(Debug, Clone)]
+pub struct Instance {
+    pub node_id: String,
+    pub weight: u32,
+    pub max_connections: Option<u32>,
+    pub request_timeout: Option<Duration>,
+    pub labels: Arc<std::collections::BTreeMap<String, String>>,
+}
+
+/// `index`'s instances by service name, sorted by node id.
+fn by_service(index: &HashMap<(String, String), Service>) -> HashMap<String, Vec<Instance>> {
+    let mut by_service: HashMap<String, Vec<Instance>> = HashMap::new();
     for ((node_id, name), svc) in index {
-        by_service.entry(name.clone()).or_default().push((node_id.clone(), svc.clone()));
+        by_service.entry(name.clone()).or_default().push(Instance {
+            node_id: node_id.clone(),
+            weight: svc.weight,
+            max_connections: svc.max_connections,
+            // Below the minimum (a config from before there was one) is
+            // taken as the minimum: at 0, every request would fail and
+            // every instance be ejected.
+            request_timeout: svc
+                .request_timeout_ms
+                .map(|ms| Duration::from_millis(ms.max(crate::config::MIN_REQUEST_TIMEOUT_MS))),
+            labels: Arc::new(svc.labels.clone()),
+        });
+    }
+    for instances in by_service.values_mut() {
+        instances.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     }
     by_service
 }

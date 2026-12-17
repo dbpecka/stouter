@@ -25,7 +25,8 @@ const MAX_EJECTION: Duration = Duration::from_secs(120);
 /// A node hosting the service, with its configured weight and limit.
 #[derive(Debug, Clone)]
 pub struct Backend {
-    pub node: NodeInfo,
+    /// As known (shared, not copied: see `SharedState::known_nodes`).
+    pub node: std::sync::Arc<NodeInfo>,
     pub weight: u32,
     /// Maximum concurrent connections (HTTP: in-flight requests) from this
     /// proxy; `None` is unlimited.
@@ -33,7 +34,7 @@ pub struct Backend {
     /// HTTP only: time allowed for response headers.
     pub request_timeout: Option<Duration>,
     /// The instance's labels, for L7 route subsets.
-    pub labels: std::collections::BTreeMap<String, String>,
+    pub labels: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 }
 
 /// Outcome of [`Balancer::pick`].
@@ -218,7 +219,7 @@ mod tests {
 
     fn backend(id: &str, weight: u32) -> Backend {
         Backend {
-            node: NodeInfo { id: id.into(), addr: String::new(), relay: None, last_seen: None, health: Default::default(), ..Default::default() },
+            node: NodeInfo { id: id.into(), addr: String::new(), relay: None, last_seen: None, health: Default::default(), ..Default::default() }.into(),
             weight,
             max_connections: None,
             request_timeout: None,

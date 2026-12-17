@@ -224,57 +224,27 @@ pub(super) fn service_backends(service_name: &str, state: &SharedState) -> Vec<B
     let by_service = state.instances_by_service.load();
     let kn = state.known_nodes.load();
 
-    let mut backends: Vec<Backend> = by_service
+    // Sorted by node id, as the index is.
+    by_service
         .get(service_name)
         .into_iter()
         .flatten()
-        .filter_map(|(node_id, svc)| {
+        .filter_map(|instance| {
             // A node never lists itself among its peers, but an instance on
             // this node (`nodeSubscribe`) is a backend too, reached directly.
-            let node = kn.get(node_id).map(routing_copy).or_else(|| own_node(state).filter(|own| own.id == *node_id))?;
+            let node = kn
+                .get(&instance.node_id)
+                .cloned()
+                .or_else(|| own_node(state).filter(|own| own.id == instance.node_id).map(Arc::new))?;
             Some(Backend {
                 node,
-                weight: svc.weight,
-                max_connections: svc.max_connections,
-                // Below the minimum (a config from before there was one) is
-                // taken as the minimum: at 0, every request would fail and
-                // every instance be ejected.
-                request_timeout: svc
-                    .request_timeout_ms
-                    .map(|ms| Duration::from_millis(ms.max(crate::config::MIN_REQUEST_TIMEOUT_MS))),
-                labels: svc.labels.clone(),
+                weight: instance.weight,
+                max_connections: instance.max_connections,
+                request_timeout: instance.request_timeout,
+                labels: instance.labels.clone(),
             })
         })
-        .collect();
-
-    backends.sort_by(|a, b| a.node.id.cmp(&b.node.id));
-    backends
-}
-
-/// What of `node` choosing and reaching it takes, copied per request: not
-/// its signed record and beat (kilobytes, mostly a certificate), only
-/// whether it has a record (see [`tunnel_routes`]).
-fn routing_copy(node: &NodeInfo) -> NodeInfo {
-    NodeInfo {
-        id: node.id.clone(),
-        addr: node.addr.clone(),
-        relay: node.relay.clone(),
-        last_seen: node.last_seen,
-        health: node.health.clone(),
-        heartbeat: node.heartbeat,
-        heard_at: node.heard_at,
-        signed: node.signed.as_ref().map(|_| crate::config::SignedNode {
-            record_json: String::new(),
-            cert: String::new(),
-            signature: String::new(),
-        }),
-        relays: node.relays.clone(),
-        addr_relayed: node.addr_relayed,
-        subscriber: node.subscriber,
-        registered_here: node.registered_here,
-        record_version: node.record_version,
-        beat: None,
-    }
+        .collect()
 }
 
 /// This node, as a backend for services it hosts itself: only a
@@ -298,7 +268,13 @@ pub(super) fn own_node(state: &SharedState) -> Option<NodeInfo> {
 pub(super) fn prefer_healthy(backends: Vec<Backend>, service_name: &str, state: &SharedState) -> Vec<Backend> {
     let now = Instant::now();
     let live = prefer(backends, |b| crate::state::node_is_live(&b.node, now));
-    prefer(live, |b| !state.service_unhealthy(&b.node.id, service_name))
+    // What the node reported, held already; this node's own, first-hand.
+    let local = state.local_health.load();
+    let own_id = state.config.node_id.as_str();
+    prefer(live, |b| {
+        let health = if b.node.id == own_id { &**local } else { &b.node.health };
+        !health.is_unhealthy(service_name)
+    })
 }
 
 /// The items of `items` satisfying `keep`, or all of them if none do.
@@ -455,7 +431,7 @@ pub(crate) fn tunnel_routes(node: &NodeInfo, state: &SharedState) -> Vec<(String
         let mut relays: Vec<&NodeInfo> = node
             .relays
             .iter()
-            .filter_map(|id| known.get(id))
+            .filter_map(|id| known.get(id).map(|n| &**n))
             .filter(|relay| !relay.addr.is_empty())
             .collect();
         let chooser = format!("{}\0{}", state.config.node_id, node.id);
@@ -724,6 +700,24 @@ mod tests {
         // the health filter fails open over the live set.
         let state = state_with(&[("a", true, &["api"]), ("b", false, &[])]).await;
         assert_eq!(ids(&find_service_nodes("api", &state)), ["a"]);
+    }
+
+    /// A request's backends point at the known nodes and the index's labels,
+    /// in node order, copying neither: each request copied every instance's
+    /// node (signed record and all) and labels, after scanning every
+    /// instance in the cluster.
+    #[tokio::test]
+    async fn backends_share_what_is_known_rather_than_copy_it() {
+        let state = state_with(&[("c", true, &[]), ("a", true, &[]), ("b", true, &[])]).await;
+        let backends = service_backends("api", &state);
+        let ids: Vec<&str> = backends.iter().map(|b| b.node.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        let known = state.known_nodes.load();
+        let index = state.instances_by_service.load();
+        for (backend, instance) in backends.iter().zip(&index["api"]) {
+            assert!(Arc::ptr_eq(&backend.node, &known[&backend.node.id]), "{} copied", backend.node.id);
+            assert!(Arc::ptr_eq(&backend.labels, &instance.labels), "{}'s labels copied", backend.node.id);
+        }
     }
 
     #[tokio::test]

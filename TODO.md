@@ -712,9 +712,9 @@ failing test or script, and every repro was run again here. Numbered on.
 - [x] **105. Each request and TCP connection scans the whole service index and deep-clones every instance's `NodeInfo`:**
   37 us per request in release with 2000 index entries. Fix: a per-service
   index of `Arc`s; `retain_nodes` with a set.
-  Fixed: partly: a service's instances are indexed by name (`instances_by_service`), backends copy only what routing needs of each node (not its signed record and beat), and `retain_nodes` uses a set. The reviewer's case (release): 37 us to 20 us per request. Left: per-instance string copies and `prefer_healthy`'s lookups.
-- [ ] **106. A merged sync that changes nothing still copies the known-nodes map** (O(N^2) per round): store only when changed.
-  Open: every merged sync changes the source node's liveness timestamps, so the map always changes; avoiding the copy needs `Arc<NodeInfo>` values (or liveness kept apart), a wider change than this finding warrants on its own.
+  Fixed: a service's instances are indexed by name, sorted, as backends take them (`instances_by_service`); a backend points at the known node and the index's labels (`Arc`s) rather than copying them; `prefer_healthy` reads the health the backend holds rather than looking each node up again; `retain_nodes` uses a set. The reviewer's case (release): 37 us to 4 us per request. A test, by pointer identity.
+- [x] **106. A merged sync that changes nothing still copies the known-nodes map** (O(N^2) per round): store only when changed.
+  Fixed: known nodes are held as `Arc<NodeInfo>`, and `update_known_nodes` hands out a `KnownNodes` that copies the map (and a node) only on the first change to it, storing only then; the merge reads before it writes, and a sign of life within a second of the last isn't recorded again. A sync with nothing new copies nothing; one that records its sender alive copies that node and the map's pointers (2000 nodes, release: 660 us to 88 us). A test, by pointer identity.
 - [x] **107. With `requireSignedConfig`, every config poll verifies the signed file under the config write lock on an async worker:**
   8 ms (release, 1.8 MB) each 10 s that every reader waits behind. Fix:
   skip an unchanged file; verify outside the lock.

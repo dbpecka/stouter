@@ -1379,9 +1379,19 @@ async fn merge_sync(
                 node.addr = kn[&node.id].addr.clone();
             }
             // Health changes are not `changed`: that flag drives persisting
-            // config, and health is runtime-only state.
-            merge_health(kn.get_mut(&node.id), &node);
-            if let Some(existing) = kn.get_mut(&node.id) {
+            // config, and health is runtime-only state. (Read first: the
+            // node is copied, see `KnownNodes`, only to change it.)
+            if kn.get(&node.id).is_some_and(|existing| node.health.version > existing.health.version) {
+                merge_health(kn.get_mut(&node.id), &node);
+            }
+            let news = kn.get(&node.id).map(|existing| {
+                existing.addr != node.addr
+                    || (existing.relay != node.relay && (node.relay.is_some() || !node.addr.is_empty()))
+                    || node.heartbeat > existing.heartbeat
+            });
+            if news == Some(false) {
+                // Nothing new about a node we know.
+            } else if let Some(existing) = kn.get_mut(&node.id) {
                 let has_addr = !node.addr.is_empty();
                 if existing.addr != node.addr {
                     info!("node {} address updated: {} -> {}", node.id, existing.addr, node.addr);
@@ -1473,19 +1483,21 @@ async fn merge_sync(
         // every round, so without this a node that can reach us but not the
         // other way round would be forgotten. Only reaching its address
         // makes it routable, below.
-        if let Some(node) = source.cn.and_then(|cn| kn.get_mut(cn)) {
-            node.heard_at = Some(now);
+        if let Some(cn) = source.cn {
+            refresh_liveness(kn, cn, false, now);
         }
         // Refresh the liveness marker for the peer we just synced with
         // directly: the node at that address, if it's the one whose
         // certificate answered. (Another node now at a dead node's old
         // address must not keep it alive.)
         if let Some(addr) = source.contact_addr {
-            for node in kn.values_mut() {
-                if !node.addr.is_empty() && node.addr == addr && source.cn.is_none_or(|cn| cn == node.id) {
-                    node.last_seen = Some(now);
-                    node.heard_at = Some(now);
-                }
+            let reached: Vec<String> = kn
+                .values()
+                .filter(|node| !node.addr.is_empty() && node.addr == addr && source.cn.is_none_or(|cn| cn == node.id))
+                .map(|node| node.id.clone())
+                .collect();
+            for id in reached {
+                refresh_liveness(kn, &id, true, now);
             }
         }
         changed
@@ -1848,7 +1860,7 @@ fn log_adoption(current: &crate::config::DynamicConfig, incoming: &crate::config
 /// that some other node signed, is dropped: only node X speaks for X.
 fn merge_signed(
     state: &SharedState,
-    kn: &mut std::collections::HashMap<String, NodeInfo>,
+    kn: &mut crate::state::KnownNodes,
     node: &NodeInfo,
     signed: crate::config::SignedNode,
     checked: &Checked,
@@ -1860,7 +1872,8 @@ fn merge_signed(
     // to reach the node can improve without its record changing, so check
     // before skipping a record we already hold.
     let mut addr_changed = false;
-    if let Some(existing) = kn.get_mut(&node.id).filter(|n| n.signed.is_some()) {
+    // Read first: the node is copied (see `KnownNodes`) only to change it.
+    let better = kn.get(&node.id).filter(|n| n.signed.is_some()).and_then(|existing| {
         let direct = source.cn == Some(node.id.as_str()) && is_wildcard(&node.addr);
         let better = if direct {
             // From the node itself: where we reached it, or it reached us.
@@ -1872,14 +1885,16 @@ fn merge_signed(
         } else {
             None
         };
-        if let Some(addr) = better {
-            if addr != existing.addr {
-                info!("node {} address updated: {} -> {addr}", node.id, existing.addr);
-                existing.addr = addr;
-                addr_changed = true;
-            }
-            existing.addr_relayed = !direct;
+        better.map(|addr| (addr, !direct)).filter(|(addr, relayed)| *addr != existing.addr || *relayed != existing.addr_relayed)
+    });
+    if let Some((addr, relayed)) = better {
+        let existing = kn.get_mut(&node.id).expect("read above");
+        if addr != existing.addr {
+            info!("node {} address updated: {} -> {addr}", node.id, existing.addr);
+            existing.addr = addr;
+            addr_changed = true;
         }
+        existing.addr_relayed = relayed;
     }
     match crate::signing::claimed_heartbeat(&signed) {
         Some(claimed) if held.is_none_or(|h| claimed > h) => {}
@@ -2229,17 +2244,39 @@ fn needs_checks(state: &SharedState, nodes: &[NodeInfo], beats: &[crate::config:
 /// Take `beat` for the node it names if it's newer than what we have and
 /// signed with the key of that node's (already verified) record. A rising
 /// beat is the only sign of life from a node with no address.
-fn merge_beat(kn: &mut std::collections::HashMap<String, NodeInfo>, beat: crate::config::SignedBeat, now: Instant) {
-    let Some(node) = kn.get_mut(&beat.id) else { return };
-    if beat.beat <= node.heartbeat || node.signed.is_none() {
+fn merge_beat(kn: &mut crate::state::KnownNodes, beat: crate::config::SignedBeat, now: Instant) {
+    // Read first: the node is copied (see `KnownNodes`) only to change it.
+    if kn.get(&beat.id).is_none_or(|node| beat.beat <= node.heartbeat || node.signed.is_none()) {
         return;
     }
+    let Some(node) = kn.get_mut(&beat.id) else { return };
     node.heartbeat = beat.beat;
     node.heard_at = Some(now);
     if node.addr.is_empty() {
         node.last_seen = Some(now);
     }
     node.beat = Some(beat);
+}
+
+/// Within this of the last sign of life recorded for a node, another isn't
+/// recorded: it would change nothing any liveness check (30 s and up) can
+/// tell, and recording it copies the node (see `KnownNodes`).
+const LIVENESS_GRAIN: Duration = Duration::from_secs(1);
+
+/// Record a sign of life from node `id` at `now` (`heard_at`, and with
+/// `contact`, direct contact: `last_seen`), unless one was recorded within
+/// [`LIVENESS_GRAIN`].
+fn refresh_liveness(kn: &mut crate::state::KnownNodes, id: &str, contact: bool, now: Instant) {
+    let fresh = |at: Option<Instant>| at.is_some_and(|at| now.saturating_duration_since(at) < LIVENESS_GRAIN);
+    let Some(node) = kn.get(id) else { return };
+    if fresh(node.heard_at) && (!contact || fresh(node.last_seen)) {
+        return;
+    }
+    let Some(node) = kn.get_mut(id) else { return };
+    node.heard_at = Some(now);
+    if contact {
+        node.last_seen = Some(now);
+    }
 }
 
 /// Adopt `incoming`'s health report if it is newer than what `existing` holds.
@@ -2602,7 +2639,7 @@ fn own_entry(state: &SharedState) -> Option<NodeInfo> {
 
 /// Known nodes plus an up-to-date entry for ourselves (address and health).
 fn snapshot_nodes(state: &SharedState) -> Vec<NodeInfo> {
-    let mut nodes: Vec<NodeInfo> = state.known_nodes.load().values().cloned().collect();
+    let mut nodes: Vec<NodeInfo> = state.known_nodes.load().values().map(|n| (**n).clone()).collect();
     if let Some(own) = own_entry(state) {
         nodes.retain(|n| n.id != own.id);
         nodes.push(own);
@@ -2615,6 +2652,50 @@ mod tests {
     use super::*;
     use crate::config::{Config, DynamicConfig, ServiceHealth};
     use tokio_util::sync::CancellationToken;
+
+    /// A sync that brings nothing new leaves the known-nodes map as it is,
+    /// and one that only says its sender is alive copies just that node:
+    /// every merged sync copied the whole map, signed records and all, and
+    /// with every peer syncing every round that was N copies of N nodes.
+    #[tokio::test]
+    async fn a_sync_that_changes_nothing_copies_no_known_node() {
+        let state = SharedState::new(Config { node_id: "me".into(), ..Config::default() }, String::new(), CancellationToken::new(), None);
+        let a_while_ago = Instant::now() - Duration::from_secs(5);
+        let known: std::collections::HashMap<String, Arc<NodeInfo>> = (0..200)
+            .map(|i| {
+                let id = format!("node{i}");
+                let node = NodeInfo {
+                    id: id.clone(),
+                    addr: format!("10.0.0.{i}:7946"),
+                    heartbeat: 5,
+                    record_version: 5,
+                    signed: Some(crate::config::SignedNode { record_json: "r".repeat(300), cert: "c".repeat(1400), signature: "s".repeat(144) }),
+                    heard_at: Some(a_while_ago),
+                    last_seen: Some(a_while_ago),
+                    ..Default::default()
+                };
+                (id, Arc::new(node))
+            })
+            .collect();
+        state.known_nodes.store(Arc::new(known));
+
+        // From a peer that doesn't say who it is: nothing changes.
+        let before = state.known_nodes.load_full();
+        merge_sync(&state, None, vec![], vec![], &SyncSource::default()).await;
+        assert!(Arc::ptr_eq(&state.known_nodes.load_full(), &before), "a sync that changed nothing replaced the map");
+
+        // From node1: it is alive, and only it is copied.
+        let source = SyncSource { cn: Some("node1"), ..Default::default() };
+        merge_sync(&state, None, vec![], vec![], &source).await;
+        let after = state.known_nodes.load_full();
+        assert!(after["node1"].heard_at.unwrap() > a_while_ago, "node1's sign of life wasn't recorded");
+        let copied: Vec<&String> = after.iter().filter(|(id, node)| !Arc::ptr_eq(node, &before[*id])).map(|(id, _)| id).collect();
+        assert_eq!(copied, ["node1"]);
+
+        // Again within a second: nothing to record.
+        merge_sync(&state, None, vec![], vec![], &source).await;
+        assert!(Arc::ptr_eq(&state.known_nodes.load_full(), &after), "a sign of life within a second was recorded again");
+    }
 
     /// A config of `pad` bytes or so.
     fn padded_config(pad: usize) -> DynamicConfig {
@@ -3320,7 +3401,7 @@ mod tests {
         let mut known = std::collections::HashMap::new();
         known.insert("n0".to_string(), NodeInfo { id: "n0".into(), addr: gone_addr, ..Default::default() });
         known.insert("n2".to_string(), NodeInfo { id: "n2".into(), addr: addr.clone(), ..Default::default() });
-        n1.known_nodes.store(Arc::new(known));
+        n1.known_nodes.store(Arc::new(known.into_iter().map(|(id, n)| (id, Arc::new(n))).collect()));
 
         apply_message(&n1, Message::ConfigUpdate { config: v8.clone() }, Some("n0")).await;
         assert_eq!(n1.dynamic_config.read().await.version, 6, "n0 can't help");
@@ -4636,7 +4717,7 @@ mod tests {
         sub.update_known_nodes(|kn| {
             let x_now = kn["x"].clone();
             for i in 0..MAX_BEATS_PER_SYNC + 500 {
-                kn.insert(format!("n{i}"), NodeInfo { id: format!("n{i}"), ..x_now.clone() });
+                kn.insert(format!("n{i}"), NodeInfo { id: format!("n{i}"), ..(*x_now).clone() });
             }
         })
         .await;
