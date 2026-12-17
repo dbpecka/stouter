@@ -269,7 +269,9 @@ instance's relative share, e.g. `9` and `1` for a 90/10 canary split. A weight
 of `0` drains an instance: it gets no new connections unless every instance is
 drained. `service add` on an instance already there changes only what it is
 given (`--weight 9` leaves the domains, protocol and health check as they
-were); to unset an option, remove the instance and add it again.
+were); to unset an option, remove the instance and add it again. Its
+`--label` and `--meta` set the keys given and keep the others; `--label
+key-` (or `--meta key-`) removes one.
 
 An optional `maxConnections` caps how many concurrent connections each
 subscriber opens to an instance (a circuit breaker). Instances at their limit
@@ -505,6 +507,14 @@ Docker's or systemd's restart policy to start it again. A closed stdout
 dumps that can't be written are dropped. Docker's
 default stop timeout is 10s; pass `-t 30` to `docker stop` (or
 `--stop-timeout 30` to `docker run`) to give long transfers the full window.
+
+The image runs stouter as its own user (uid and gid 10001), not root; it
+may still bind ports below 1024 (the binary has `cap_net_bind_service`).
+That user must own the config directory and `tlsDir`, as it writes there:
+`deploy.sh` and `docker-create.sh` give them to the user the image says it
+runs as (`docker run --user` another one, and that one must). The image is
+built with `--locked`, as CI builds: a `Cargo.lock` that doesn't match
+`Cargo.toml` fails the build.
 
 Keep `tlsDir` on a mounted volume (inside the config directory, or mounted
 itself): in the container's own filesystem, the CA node's CA would be

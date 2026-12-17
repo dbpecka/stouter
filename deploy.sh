@@ -100,11 +100,15 @@ debug "RESTART_ONLY=$RESTART_ONLY"
 # at that path, and at the path as written too if the daemon will look for
 # it there (a symlink outside the config directory). By the text alone, a
 # tlsDir such as `config/../tls` was mounted nowhere, so its CA lived in the
-# container and the next deploy made a new one no node trusts. Expects D
-# (the cluster's directory), RO (":ro" or "") and CREATE ("yes" to create
-# the directory, "no" to mount it only if it exists).
+# container and the next deploy made a new one no node trusts. Both are
+# given to the user the image runs as (not root, in images that say so).
+# Expects D (the cluster's directory), IMG (the image), RO (":ro" or "")
+# and CREATE ("yes" to create the directory, "no" to mount it only if it
+# exists).
 TLS_MOUNTS='
   C="$D/config"
+  OWNER=$(docker image inspect -f "{{.Config.User}}" "$IMG" 2>/dev/null)
+  [ -z "$OWNER" ] || chown -R "$OWNER" "$C"
   set -- -v "$C:$C$RO"
   TLS_DIR=$(sed -n "s/.*\"tlsDir\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$C/stouter.json" | head -n 1)
   if [ -z "$TLS_DIR" ]; then
@@ -115,6 +119,7 @@ TLS_MOUNTS='
     if [ -d "$T" ]; then
       R=$(cd "$T" && pwd -P)
       CR=$(cd "$C" && pwd -P)
+      [ -z "$OWNER" ] || chown -R "$OWNER" "$R"
       case "$R" in "$CR" | "$CR"/*) ;; *) set -- "$@" -v "$R:$R$RO" ;; esac
       case "$T" in "$C" | "$C"/* | */.. | */../*) ;; *) [ "$T" = "$R" ] || set -- "$@" -v "$R:$T$RO" ;; esac
     fi
@@ -220,7 +225,7 @@ if [[ "$CHECK_HELP" == *--local* ]]; then
   # With its tlsDir too (read-only), as the daemon will have it: an
   # incomplete set of certificates would stop it as surely as a bad config.
   if ! remote_sudo "
-    D=$RD RO=:ro CREATE=no
+    D=$RD IMG=$IMAGE_TAG RO=:ro CREATE=no
     $TLS_MOUNTS
     docker run --rm --network none \"\$@\" $IMAGE_TAG --config \"\$D/config/stouter.json\" check --local
   "; then
@@ -246,7 +251,7 @@ debug "Starting new container: $CONTAINER_NAME (--network host, config=$REMOTE_D
 # every node's certificates) would live only in the container, and the next
 # deploy, replacing the container, would make a new CA no other node trusts.
 remote_sudo "
-  D=$RD RO= CREATE=yes
+  D=$RD IMG=$IMAGE_TAG RO= CREATE=yes
   $TLS_MOUNTS
   docker run -d \
     --name $CONTAINER_NAME \

@@ -814,36 +814,43 @@ finding below has a failing test or script (kept in the worktrees
 
 ## Low
 
-- [ ] **118. A status retry keeps the first node's `maxConnections` slot** (and its unread
+- [x] **118. A status retry keeps the first node's `maxConnections` slot** (and its unread
   response, so its pooled connection) until the retry ends: with tight
   limits, a concurrent request gets a spurious 503 `circuit_open`. Test:
   `review7_a_status_retry_frees_the_first_nodes_slot`. Fix: keep only the
   fallback's status, headers and a small buffered body; drop the slot.
-- [ ] **119. `NodeJoin` records a wildcard address as sent:** `init` with a wildcard bind
+  Fixed: an answer retried away from is read in full (up to 64 KiB, within 1 s; past that its body is dropped) and kept as the fallback without the node's slot or connection, which are freed before the retry (`keep_as_fallback`). Tests: the reviewer's (request 2 is answered by the freed node), and that a client whose every node fails gets the last answer whole.
+- [x] **119. `NodeJoin` records a wildcard address as sent:** `init` with a wildcard bind
   announces `0.0.0.0:port`; receivers store it for a new node and even let
   it replace a good known address, so they stop dialling it until its next
   sync rewrites it. Tests: `review7_node_join_wildcard_is_not_recorded_for_a_new_node`,
   `review7_node_join_wildcard_does_not_replace_a_known_address`. Fix:
   rewrite with the connection's host as syncs do; never replace a real
   address with a wildcard.
-- [ ] **120. An unverified config can start a history catch-up:** `revocation_lifted_by`
+  Fixed: `apply_message` takes the connection's host: a wildcard address in `NodeJoin` is rewritten with it (as syncs do), and a wildcard left (host unknown) is never recorded nor replaces a known address. A test.
+- [x] **120. An unverified config can start a history catch-up:** `revocation_lifted_by`
   runs before `verify_unlocked` and reads only the claimed signer cert.
   Bounded: once per peer per minute, the sender only, at most 21 requests.
   Test: `review7_unverified_config_does_not_start_a_history_catch_up`.
   Fix: verify the signature and chain before starting one.
-- [ ] **121. `tlsDir: ""` counts as set:** `keep_pushed` treats a CLI file with a nodeId
+  Fixed: `revocation_lifted_by` also needs the signature to check out with the certificate it names, one the cluster CA issued (`signing::signed_by_its_signer`, which ignores this node's revocations: that's the point). The reviewer's test; the real catch-up test still passes.
+- [x] **121. `tlsDir: ""` counts as set:** `keep_pushed` treats a CLI file with a nodeId
   and a blank tlsDir as a node's and doesn't keep the pushed config (the
   revocation isn't recorded); `init`, `load_cli_material` and
   `cli_tls_context` use "" as a directory too (code reading). Test:
   `review_keep_pushed_takes_an_empty_tls_dir_as_set`. Fix: `tls_path`
   returns `None` for a blank value; use it everywhere.
-- [ ] **122. `--label`/`--meta` replace the instance's whole map,** while README says
+  Fixed: `Config::tls_path` is `None` for a blank `tlsDir`, as `validate_local` has it; `keep_pushed` and `init` use it. The reviewer's test.
+- [x] **122. `--label`/`--meta` replace the instance's whole map,** while README says
   `service add` on an existing instance "changes only what it is given": an
   existing label is silently dropped. Test:
   `review_service_add_label_replaces_the_whole_map`. Fix: merge (with a way
   to remove a key), or document the replacement.
-- [ ] **123. The Dockerfile builds without `--locked` and runs as root:** a stale
+  Fixed: `--label`/`--meta` set the keys given and keep the others (`key-` removes one), as README says `service add` changes only what it is given; README and help say so. The reviewer's test, with a removal.
+- [x] **123. The Dockerfile builds without `--locked` and runs as root:** a stale
   Cargo.lock (an uncommitted Cargo.toml edit, which deploy.sh uploads) builds
   with dependency versions CI never ran; no `USER` in the runtime stage.
   Script: `r7-ops/review-ops-repro/unlocked-build.sh`. Fix: `--locked`; a
   non-root user owning the config and tlsDir.
+
+  Fixed: the Dockerfile builds with `--locked` and runs as uid/gid 10001 (with `cap_net_bind_service` on the binary for ports below 1024); deploy.sh and docker-create.sh give the config directory and the resolved tlsDir to the user the image says it runs as (none for an older root image). deploy-scripts.sh checks the ownership; deploy-host.sh that the container runs as 10001.

@@ -49,11 +49,13 @@ answers() {
 }
 # Each cluster runs an image of its own (not one every cluster shares).
 runs_own_image() { [[ "$(on_host "docker inspect -f '{{.Config.Image}}' $CONTAINER")" == "stouter-$CLUSTER:current" ]]; }
+runs_unprivileged() { [[ "$(on_host "docker exec $CONTAINER id -u")" == 10001 ]]; }
 ca_hash() { on_host "cat $TLS/ca.crt" | sha256sum | cut -d' ' -f1; }
 
 if deploy; then pass "deploy.sh deploys"; else fail "deploy.sh deploys"; cat "$WORK/deploy.log"; finish; fi
 check "the container runs" running
 check "the container runs the cluster's own image" runs_own_image
+check "the daemon runs as its own user, not root" runs_unprivileged
 check "the daemon answers" wait_for 30 answers
 check "the config is in place" on_host "test -f $REMOTE/config/stouter.json"
 check "the CA is on the host, outside the container" wait_for 10 on_host "test -f $TLS/ca.crt"

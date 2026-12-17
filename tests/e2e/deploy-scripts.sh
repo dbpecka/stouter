@@ -5,7 +5,8 @@
 # the directory a config's tlsDir resolves to (`..` and symlinks followed)
 # is on a bind mount, whatever its text, with nothing warned; and that each
 # cluster runs an image of its own, so building for one doesn't change
-# what another gets. Needs bash and coreutils (realpath).
+# what another gets, as its own user if the image says so. Needs bash and
+# coreutils (realpath).
 DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$DIR/../.." && pwd)
 source "$DIR/common.sh"
@@ -16,13 +17,13 @@ W="$WORK/fake"
 mkdir -p "$W/bin"
 LOG="$W/docker.log"
 # Fake docker: logs every call, answers the probes; `image inspect` finds
-# the images listed in $W/images.
+# the images listed in $W/images, and says they run as the user in $W/user.
 cat > "$W/bin/docker" <<EOF
 #!/bin/sh
 echo "\$*" >> "$LOG"
 case "\$1 \$2" in
   "run --rm") case "\$*" in *"check --help"*) echo "  --local";; esac; exit 0 ;;
-  "image inspect") grep -qxF "\$3" "$W/images" 2>/dev/null; exit ;;
+  "image inspect") if [ "\$3" = -f ]; then cat "$W/user" 2>/dev/null; exit 0; fi; grep -qxF "\$3" "$W/images" 2>/dev/null; exit ;;
   "inspect -f") echo "true 0"; exit 0 ;;
   inspect*) exit 1 ;;
 esac
@@ -43,6 +44,8 @@ cat > /dev/null
 exec "$@"
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$W/bin/scp"
+# Fake chown: logs what it would give to whom.
+printf '#!/bin/sh\necho "$*" >> "%s/chown.log"\n' "$W" > "$W/bin/chown"
 chmod +x "$W/bin/"*
 export PATH="$W/bin:$PATH" DEPLOY_SETTLE_SECONDS=0
 
@@ -121,6 +124,24 @@ setup tls
 echo stouter:latest > "$W/images"
 echo pw | "$REPO/deploy.sh" -r -n beta user@host >/dev/null 2>&1
 check "a restart on a host with only stouter:latest takes it for the cluster" grep -qx 'tag stouter:latest stouter-beta:current' "$LOG"
+# An image that runs as its own user gets the config directory and tlsDir
+# (resolved) as that user's; an older one (root) changes no owner.
+chowned() { grep -qxF -- "-R 10001:10001 $1" "$W/chown.log" 2>/dev/null; }
+LINK='mkdir -p "$W/srv/disk/tls" && ln -s "$W/srv/disk/tls" "$C/tls"'
+setup tls "$LINK"; echo 10001:10001 > "$W/user"; rm -f "$W/chown.log"
+echo pw | "$REPO/deploy.sh" -r user@host >/dev/null 2>&1
+check "deploy.sh: the config directory is the image's user's" chowned "$C"
+check "deploy.sh: the tlsDir it resolves to too" chowned "$W/srv/disk/tls"
+setup tls "$LINK"; rm -f "$W/chown.log"
+(cd "$C" && STOUTER_IMAGE=stouter bash "$REPO/docker-create.sh" "$C" >/dev/null 2>&1)
+check "docker-create: the config directory is the image's user's" chowned "$C"
+check "docker-create: the tlsDir it resolves to too" chowned "$W/srv/disk/tls"
+rm -f "$W/user" "$W/chown.log"
+setup tls
+echo pw | "$REPO/deploy.sh" -r user@host >/dev/null 2>&1
+(cd "$C" && bash "$REPO/docker-create.sh" "$C" >/dev/null 2>&1)
+check "an image running as root changes no owner" test ! -e "$W/chown.log"
+
 # The default cluster's image is plain `stouter`.
 setup tls
 echo pw | "$REPO/deploy.sh" -r user@host >/dev/null 2>&1

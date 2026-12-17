@@ -1437,7 +1437,9 @@ impl Config {
     /// or CLI run from elsewhere finds the same certificates (rather than
     /// making a new CA there). `None` if `tlsDir` isn't set.
     pub fn tls_path(&self) -> Option<String> {
-        let dir = self.tls_dir.as_deref()?;
+        // A blank one is none (as `validate_local` has it): not the current
+        // directory, nor a node's file to the CLI (see `keep_pushed`).
+        let dir = self.tls_dir.as_deref().filter(|dir| !dir.trim().is_empty())?;
         match &self.file_dir {
             Some(base) if !dir.trim().is_empty() && Path::new(dir).is_relative() => {
                 Some(base.join(dir).to_string_lossy().into_owned())

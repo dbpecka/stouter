@@ -325,14 +325,16 @@ enum ServiceAction {
         /// failure). Unset: TCP connect check only.
         #[arg(long)]
         health_path: Option<String>,
-        /// Label for routes to select this instance by, as `key=value`.
-        /// Repeatable.
-        #[arg(long = "label", value_parser = parse_key_value)]
-        labels: Vec<(String, String)>,
+        /// Label for routes to select this instance by, as `key=value`;
+        /// `key-` removes one. Repeatable. On an instance already there,
+        /// added to (or changes) its labels: the others are kept.
+        #[arg(long = "label", value_parser = parse_key_change)]
+        labels: Vec<(String, Option<String>)>,
         /// Metadata for integrations as `key=value`, e.g.
-        /// `--meta traefik.scheme=h2c` for the Traefik plugin. Repeatable.
-        #[arg(long = "meta", value_parser = parse_key_value)]
-        meta: Vec<(String, String)>,
+        /// `--meta traefik.scheme=h2c` for the Traefik plugin; `key-`
+        /// removes one. Repeatable; kept as for `--label`.
+        #[arg(long = "meta", value_parser = parse_key_change)]
+        meta: Vec<(String, Option<String>)>,
         /// Fixed `127.0.0.1` port subscribers open this service's proxy on
         /// (random when unset).
         #[arg(long)]
@@ -605,7 +607,7 @@ async fn main() -> Result<()> {
                 cfg.node_id = config::get_hostname();
             }
             // Certificates beside the config, wherever the daemon runs from.
-            if cfg.tls_dir.is_none() {
+            if cfg.tls_path().is_none() {
                 let config_path = std::path::absolute(&cli.config).unwrap_or_else(|_| cli.config.clone().into());
                 let dir = config_path.parent().unwrap_or(std::path::Path::new(".")).join("tls");
                 cfg.tls_dir = Some(dir.to_string_lossy().into_owned());
@@ -2149,7 +2151,7 @@ fn keep_pushed(config_path: &str, pushed: &config::DynamicConfig, material: &pki
     let Ok(mut file) = Config::load(config_path) else { return };
     let hosts = |dc: &config::DynamicConfig, node: &str| dc.service_groups.iter().flat_map(|g| &g.services).any(|s| s.node_id == node);
     let known = members.contains(&file.node_id) || (hosts(&file.dynamic_config, &file.node_id) && hosts(pushed, &file.node_id));
-    if file.tls_dir.is_some() && !file.node_id.is_empty() && !known {
+    if file.tls_path().is_some() && !file.node_id.is_empty() && !known {
         eprintln!(
             "note: not updating {config_path}: the cluster the change went to doesn't know node '{}'; if it is that \
              node's cluster, `stouter config pull` its config",
@@ -2466,8 +2468,10 @@ struct ServiceFlags {
     protocol: Option<config::Protocol>,
     request_timeout_ms: Option<u64>,
     health_path: Option<String>,
-    labels: std::collections::BTreeMap<String, String>,
-    meta: std::collections::BTreeMap<String, String>,
+    /// Labels to set (`Some`) or remove (`None`).
+    labels: std::collections::BTreeMap<String, Option<String>>,
+    /// Metadata to set (`Some`) or remove (`None`).
+    meta: std::collections::BTreeMap<String, Option<String>>,
     local_port: Option<u16>,
 }
 
@@ -2499,8 +2503,10 @@ impl ServiceFlags {
             protocol: self.protocol.unwrap_or(base.protocol),
             request_timeout_ms: self.request_timeout_ms.or(base.request_timeout_ms),
             health_path: self.health_path.or(base.health_path),
-            labels: if self.labels.is_empty() { base.labels } else { self.labels },
-            meta: if self.meta.is_empty() { base.meta } else { self.meta },
+            // Each given key changes; the rest keep their value (they were
+            // all dropped when any was given).
+            labels: apply_key_changes(base.labels, self.labels),
+            meta: apply_key_changes(base.meta, self.meta),
             local_port: self.local_port.or(base.local_port),
             ..base
         }
@@ -2583,6 +2589,28 @@ fn print_status(
 }
 
 /// Parse a `key=value` argument (`--label`, `--meta`).
+/// `map` with `changes` made: each key set to its value, or removed.
+fn apply_key_changes(
+    mut map: std::collections::BTreeMap<String, String>,
+    changes: std::collections::BTreeMap<String, Option<String>>,
+) -> std::collections::BTreeMap<String, String> {
+    for (key, value) in changes {
+        match value {
+            Some(value) => map.insert(key, value),
+            None => map.remove(&key),
+        };
+    }
+    map
+}
+
+/// `key=value` (set), or `key-` (remove).
+fn parse_key_change(arg: &str) -> std::result::Result<(String, Option<String>), String> {
+    match arg.strip_suffix('-').filter(|key| !key.is_empty() && !key.contains('=')) {
+        Some(key) => Ok((key.to_string(), None)),
+        None => parse_key_value(arg).map(|(key, value)| (key, Some(value))).map_err(|_| format!("'{arg}' must look like key=value (or key- to remove it)")),
+    }
+}
+
 fn parse_key_value(arg: &str) -> std::result::Result<(String, String), String> {
     match arg.split_once('=') {
         Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
@@ -3710,6 +3738,89 @@ mod tests {
         assert!(instance(&dc, "other", "api", "host1").is_none());
     }
 
+    /// `tlsDir: ""` is no tlsDir (as `validate_local` has it): an admin's
+    /// CLI file with a `nodeId` and a blank `tlsDir` keeps a pushed config
+    /// of its cluster, as one without the key does. It was taken for a
+    /// node's file, and left at the older version, without the revocation
+    /// pushed, unless the cluster listed that node id.
+    #[test]
+    fn keep_pushed_takes_a_blank_tls_dir_for_none() {
+        let (dir, certs) = cluster_certs(&["alice"]);
+        let path = dir.join("alice.json");
+        let path = path.to_str().unwrap();
+        let alice = signing::Signer::from_material(&certs["alice"]).unwrap();
+        let v10 = signing::sign(&config::DynamicConfig { version: 10, ..api_on_port(3000) }, &alice).unwrap();
+        let mut v11 = config::DynamicConfig { version: 11, ..api_on_port(3000) };
+        v11.revoked.nodes = vec!["rob".to_string()];
+        let v11 = signing::sign(&v11, &alice).unwrap();
+        let save = |tls_dir: Option<&str>| {
+            Config {
+                node_id: "alice".into(),
+                tls_dir: tls_dir.map(Into::into),
+                require_signed_config: true,
+                admin_cns: vec!["alice".to_string()],
+                dynamic_config: v10.clone(),
+                ..Config::default()
+            }
+            .save(path)
+            .unwrap();
+        };
+        let held = || Config::load(path).unwrap().dynamic_config;
+        let members = ["m".to_string()];
+
+        // No tlsDir: kept.
+        save(None);
+        keep_pushed(path, &v11, &certs["alice"], &members);
+        let without = held();
+        // `"tlsDir": ""`: no tlsDir either (it's written to the file as such).
+        save(Some(""));
+        assert!(std::fs::read_to_string(path).unwrap().contains("\"tlsDir\": \"\""));
+        assert_eq!(Config::load(path).unwrap().tls_path(), None, "a blank tlsDir is none");
+        keep_pushed(path, &v11, &certs["alice"], &members);
+        let with_empty = held();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((without.version, without.revoked.nodes.clone()), (11, vec!["rob".to_string()]), "control: kept");
+        assert_eq!(
+            (with_empty.version, with_empty.revoked.nodes.clone()),
+            (11, vec!["rob".to_string()]),
+            "tlsDir \"\" made keep_pushed treat the CLI file as node 'alice''s and leave it at v{} without the revocation",
+            with_empty.version
+        );
+    }
+    /// `service add --label` / `--meta` on an instance already there change
+    /// the keys given and keep the rest (README: "changes only what it is
+    /// given"); `key-` removes one. `--label version=v2` on an instance
+    /// labelled `track=canary` dropped `track` (and `--meta` likewise).
+    #[test]
+    fn service_add_labels_and_meta_change_only_the_keys_given() {
+        let existing: Service = serde_json::from_value(serde_json::json!({
+            "name": "api", "nodeId": "host1", "nodePort": 3000,
+            "labels": {"track": "canary"}, "meta": {"traefik.scheme": "h2c"},
+        }))
+        .unwrap();
+        let flags = ServiceFlags {
+            domains: None,
+            weight: None,
+            max_connections: None,
+            protocol: None,
+            request_timeout_ms: None,
+            health_path: None,
+            labels: [("version".to_string(), Some("v2".to_string()))].into_iter().collect(),
+            meta: [("owner".to_string(), Some("team-a".to_string())), ("traefik.scheme".to_string(), None)].into_iter().collect(),
+            local_port: None,
+        };
+        let changed = flags.apply(Some(existing), "api", "host1", 3000);
+        let labels: Vec<_> = changed.labels.keys().cloned().collect();
+        let meta: Vec<_> = changed.meta.keys().cloned().collect();
+        assert_eq!(
+            (labels, meta),
+            (vec!["track".to_string(), "version".to_string()], vec!["owner".to_string()]),
+            "the labels the instance had kept, and `traefik.scheme-` removed"
+        );
+        assert_eq!(parse_key_change("track-").unwrap(), ("track".into(), None));
+        assert_eq!(parse_key_change("track=v-").unwrap(), ("track".into(), Some("v-".into())));
+        assert!(parse_key_change("-").is_err() && parse_key_change("novalue").is_err());
+    }
     #[test]
     fn parse_key_value_requires_key() {
         assert_eq!(parse_key_value("version=v2").unwrap(), ("version".into(), "v2".into()));

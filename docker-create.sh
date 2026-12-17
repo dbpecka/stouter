@@ -16,6 +16,16 @@ CONFIG_DIR="${1:-/srv/stouter/config}"
 CONFIG_DIR=$(cd "$CONFIG_DIR" && pwd)
 CONFIG="$CONFIG_DIR/stouter.json"
 
+IMAGE="${STOUTER_IMAGE:-stouter}"
+# The user the image runs as (not root, in images that say so) must own
+# the config directory and tlsDir: it writes there.
+owner=$(docker image inspect -f '{{.Config.User}}' "$IMAGE" 2>/dev/null || true)
+own() {
+  [[ -z "$owner" ]] || chown -R "$owner" "$1" ||
+    { echo "error: $1 must belong to $owner, the user $IMAGE runs as (run this as root)" >&2; exit 1; }
+}
+own "$CONFIG_DIR"
+
 mounts=(-v "$CONFIG_DIR:$CONFIG_DIR")
 tls_dir=$(sed -n 's/.*"tlsDir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG" | head -n 1)
 # The directory tlsDir resolves to (a relative one from the config
@@ -29,6 +39,7 @@ else
   case "$tls_dir" in /*) wanted=$tls_dir ;; *) wanted=$CONFIG_DIR/$tls_dir ;; esac
   mkdir -p "$wanted"
   resolved=$(cd "$wanted" && pwd -P)
+  own "$resolved"
   config_resolved=$(cd "$CONFIG_DIR" && pwd -P)
   case "$resolved" in "$config_resolved" | "$config_resolved"/*) ;; *) mounts+=(-v "$resolved:$resolved") ;; esac
   case "$wanted" in
@@ -44,4 +55,4 @@ docker run -d \
     --stop-timeout 30 \
     --network host \
     "${mounts[@]}" \
-    "${STOUTER_IMAGE:-stouter}" --config "$CONFIG"
+    "$IMAGE" --config "$CONFIG"

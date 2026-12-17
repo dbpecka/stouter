@@ -228,6 +228,10 @@ impl HttpProxy {
                     (resp, Some(node_id))
                 }
             }
+            Outcome::Kept { mut resp, node_id } => {
+                strip_hop_by_hop(resp.headers_mut(), false);
+                (resp, Some(node_id))
+            }
             Outcome::Error(status, reason) => {
                 if let Some(e) = &log.last_err {
                     debug!("{} {} for {}: {reason}: {e}", status.as_u16(), path, self.service_name);
@@ -415,7 +419,8 @@ impl HttpProxy {
                             ("http.response.status_code", i64::from(status.as_u16()).into()),
                         ],
                     });
-                    fallback = Some(outcome);
+                    let Outcome::Response { resp, slot, node_id } = outcome else { unreachable!() };
+                    fallback = Some(keep_as_fallback(resp, slot, node_id).await);
                 }
                 Err(e) if e.is_connect() => {
                     debug!("connect to node {node_id} for {} failed: {e:?}", self.service_name);
@@ -850,7 +855,38 @@ enum Outcome {
         slot: super::balancer::Slot,
         node_id: String,
     },
+    /// A node's answer read in full (see [`keep_as_fallback`]): it holds
+    /// neither the node's slot nor its connection.
+    Kept {
+        resp: Response<ProxyBody>,
+        node_id: String,
+    },
     Error(StatusCode, &'static str),
+}
+
+/// Most of a retried-away answer's body kept, to return if no other node
+/// does better; past it (or [`FALLBACK_BODY_WITHIN`]) the body is dropped.
+const MAX_FALLBACK_BODY: usize = 64 * 1024;
+
+/// How long a retried-away answer's body is read for.
+const FALLBACK_BODY_WITHIN: Duration = Duration::from_secs(1);
+
+/// `resp`, a retryable answer from node `node_id`, read in full to return
+/// if no other node does better, so its slot (`maxConnections`) and its
+/// connection are free while the request is retried elsewhere: held until
+/// then, the node refused other requests (`circuit_open`) though idle.
+async fn keep_as_fallback(resp: Response<Incoming>, slot: super::balancer::Slot, node_id: String) -> Outcome {
+    let (mut parts, body) = resp.into_parts();
+    let limited = http_body_util::Limited::new(body, MAX_FALLBACK_BODY);
+    let body = match tokio::time::timeout(FALLBACK_BODY_WITHIN, limited.collect()).await {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        _ => Bytes::new(),
+    };
+    drop(slot);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+    let resp = Response::from_parts(parts, Full::new(body).map_err(|never| match never {}).boxed());
+    Outcome::Kept { resp, node_id }
 }
 
 pub(super) fn error_response(status: StatusCode, reason: &'static str) -> Response<ProxyBody> {
@@ -1944,6 +1980,55 @@ mod tests {
         let third = get_with_error(proxy.clone()).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(third.0, 200, "a GET whose pooled connection to a was closed, with b healthy, got {third:?}");
+    }
+
+    /// A status retry frees the first node's `maxConnections` slot (and its
+    /// pooled connection) while it goes on. Nodes `a` and `b`,
+    /// `maxConnections: 1` each. Request 1 gets 503 from `a` and is retried
+    /// on `b`, which takes 1 s. Meanwhile `a` is idle and answers request 2;
+    /// it was refused 503 `circuit_open`, `a`'s slot held by request 1's
+    /// discarded 503 until its retry ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_status_retry_frees_the_first_nodes_slot() {
+        let dir = std::env::temp_dir().join(format!("stouter_r7_slot_{}_{}", std::process::id(), rand::random::<u64>()));
+        // `a`: 503 to its first request, 200 after. `b`: 200 after 1 s.
+        let a = scripted_node(&dir, "a", Arc::new(|_, n| Some((Duration::ZERO, if n == 0 { 503 } else { 200 })))).await;
+        let b = scripted_node(&dir, "b", Arc::new(|_, _| Some((Duration::from_secs(1), 200)))).await;
+        let sub = subscriber_of(&dir, "api", &[("a", a), ("b", b)], Some(1)).await;
+        let proxy = HttpProxy::new("api".into(), sub.clone(), Arc::new(Balancer::new()));
+        let first = tokio::spawn(get_through(proxy.clone()));
+        // Request 1 has had its 503 from `a` and is waiting on `b`.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let second = get_with_error(proxy.clone()).await;
+        let first = first.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(first, 200, "request 1, retried on b");
+        assert_eq!(second.0, 200, "request 2 found node a's slot still held by request 1's retried-away 503: {second:?}");
+    }
+
+    /// When every node answers 503, the client gets the last real answer,
+    /// body and all, from the copy kept while the request was retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn when_every_node_fails_the_client_gets_a_real_answer_whole() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("stouter_fallback_{}_{}", std::process::id(), rand::random::<u64>()));
+        let a = scripted_node(&dir, "a", Arc::new(|_, _| Some((Duration::ZERO, 503)))).await;
+        let b = scripted_node(&dir, "b", Arc::new(|_, _| Some((Duration::ZERO, 503)))).await;
+        let sub = subscriber_of(&dir, "api", &[("a", a), ("b", b)], None).await;
+        let proxy = HttpProxy::new("api".into(), sub.clone(), Arc::new(Balancer::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            proxy.serve_connection(tcp).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nhost: api\r\nconnection: close\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.to_ascii_lowercase().contains("content-length: 2\r\n") && response.ends_with("\r\n\r\nok"), "{response}");
     }
 
     /// One GET through `proxy`: the status and any `x-stouter-error`.

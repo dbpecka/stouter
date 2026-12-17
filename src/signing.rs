@@ -284,6 +284,31 @@ pub fn expired_signer(dc: &DynamicConfig) -> Option<(String, u64)> {
 
 /// Who signed `dc` (their certificate's CN) and that certificate's
 /// fingerprint (lowercase hex, as `revoked.certs` holds them).
+/// Whether `dc`'s signature was made with the key of the certificate it
+/// names, one the cluster CA issued and valid when it says it was signed,
+/// whether or not this node holds that certificate revoked: what a config
+/// that may lift its signer's revocation (see `gossip::revocation_lifted_by`)
+/// must show before the node goes asking for the versions it missed. Any
+/// node could otherwise name a revoked admin's certificate (which every
+/// member has seen in configs) around a junk signature.
+pub fn signed_by_its_signer(dc: &DynamicConfig, tls: &TlsContext) -> bool {
+    let Some(sig) = dc.signature.as_ref() else { return false };
+    let Ok(config) = serde_json::from_str::<DynamicConfig>(&sig.config_json) else { return false };
+    let at = match config.signed_at {
+        Some(at) if at > now_secs() + SIGNING_CLOCK_SLACK => return false,
+        Some(at) => rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(at)),
+        None => rustls::pki_types::UnixTime::now(),
+    };
+    let Ok(cert) = unhex(&sig.signer_cert).map(CertificateDer::from) else { return false };
+    let Ok(signature) = unhex(&sig.signature) else { return false };
+    tls.issued_by_cluster_ca_at(&cert, at).is_ok()
+        && webpki::EndEntityCert::try_from(&cert).is_ok_and(|end_entity| {
+            end_entity
+                .verify_signature(webpki::aws_lc_rs::ECDSA_P256_SHA256, &[CONFIG_DOMAIN, sig.config_json.as_bytes()].concat(), &signature)
+                .is_ok()
+        })
+}
+
 pub fn signer_of(dc: &DynamicConfig) -> Option<(String, [u8; 32], String)> {
     let der = unhex(&dc.signature.as_ref()?.signer_cert).ok()?;
     let fingerprint = crate::tls::fingerprint(&der);

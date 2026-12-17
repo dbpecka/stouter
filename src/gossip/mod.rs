@@ -372,7 +372,7 @@ async fn handle_gossip_message(mut stream: MeshStream, peer_addr: String, msg: M
         }
         other => {
             let peer_cn = stream.peer_cn().map(str::to_string);
-            apply_message(&state, other, peer_cn.as_deref()).await;
+            apply_message(&state, other, peer_cn.as_deref(), host_of(&peer_addr)).await;
         }
     }
 }
@@ -1710,7 +1710,10 @@ enum Adoption {
 /// Whether `incoming`'s signer is revoked here, but not in `incoming`
 /// itself: the cluster lifted the revocation in a version this node missed
 /// (it may be offered only the newest), so it would refuse every config
-/// that signer makes from now on.
+/// that signer makes from now on. Only for a config its signer did sign
+/// (the signature checks out, with a certificate from the cluster CA): one
+/// naming a revoked certificate around a junk signature started a catch-up
+/// for nothing.
 fn revocation_lifted_by(state: &SharedState, incoming: &crate::config::DynamicConfig) -> bool {
     let (Some((cn, fingerprint, fingerprint_hex)), Some(tls)) = (crate::signing::signer_of(incoming), state.tls.as_deref()) else {
         return false;
@@ -1718,6 +1721,7 @@ fn revocation_lifted_by(state: &SharedState, incoming: &crate::config::DynamicCo
     tls.revocations().is_revoked(Some(&cn), &fingerprint)
         && !incoming.revoked.nodes.contains(&cn)
         && !incoming.revoked.lists_cert(&fingerprint_hex)
+        && crate::signing::signed_by_its_signer(incoming, tls)
 }
 
 /// How often one peer is asked for configs this node missed.
@@ -2306,7 +2310,7 @@ fn merge_health(existing: Option<&mut NodeInfo>, incoming: &NodeInfo) {
 
 /// Apply a non-Sync gossip message to local state. `peer_cn` names the
 /// sender's certificate: a node may only announce its own join or leave.
-async fn apply_message(state: &Arc<SharedState>, msg: Message, peer_cn: Option<&str>) {
+async fn apply_message(state: &Arc<SharedState>, msg: Message, peer_cn: Option<&str>, peer_host: Option<&str>) {
     match msg {
         Message::ConfigUpdate { config } => {
             let updated = adopt_from_peer(state, config, "config update received", peer_cn).await == Adoption::Adopted;
@@ -2324,16 +2328,26 @@ async fn apply_message(state: &Arc<SharedState>, msg: Message, peer_cn: Option<&
                 warn!("ignoring NodeJoin for {id} sent by {}", peer_cn.unwrap_or("an unnamed peer"));
                 return;
             }
+            // A node bound to a wildcard (no advertiseAddr) announces it:
+            // where it reached us from says where it is, as for a sync. A
+            // wildcard is no address to dial: it never replaces a known
+            // one, and a node known only by one waits for its first sync.
+            let addr = match peer_host.and_then(|host| rewrite_wildcard(&addr, host)) {
+                Some(rewritten) => rewritten,
+                None => addr,
+            };
             state.unbury(&id);
             state.update_known_nodes(|kn| {
-                if let Some(existing) = kn.get_mut(&id) {
-                    if existing.addr != addr {
-                        info!("node {id} address updated: {} -> {addr}", existing.addr);
-                        existing.addr = addr;
-                        true
-                    } else {
-                        false
-                    }
+                if is_wildcard(&addr) {
+                    debug!("NodeJoin from {id} at {addr}, which says nothing of where it is: ignoring the address");
+                    return false;
+                }
+                if kn.get(&id).is_some_and(|existing| existing.addr == addr) {
+                    false
+                } else if let Some(existing) = kn.get_mut(&id) {
+                    info!("node {id} address updated: {} -> {addr}", existing.addr);
+                    existing.addr = addr;
+                    true
                 } else {
                     info!("node joined: {id} @ {addr}");
                     let now = Instant::now();
@@ -2705,6 +2719,75 @@ mod tests {
         // Again within a second: nothing to record.
         merge_sync(&state, None, vec![], vec![], &source).await;
         assert!(Arc::ptr_eq(&state.known_nodes.load_full(), &after), "a sign of life within a second was recorded again");
+    }
+
+    /// `stouter init` on a node bound to 0.0.0.0 (no advertiseAddr) sends
+    /// `NodeJoin { addr: "0.0.0.0:port" }`. A peer that already reaches the
+    /// node at a real address keeps it (it took the wildcard, and stopped
+    /// dialling the node); one first hearing of it records where the
+    /// connection came from, or nothing if that isn't known.
+    #[tokio::test]
+    async fn a_node_join_from_a_wildcard_bind_records_no_wildcard() {
+        let state = SharedState::new(Config { node_id: "peer".into(), ..Config::default() }, String::new(), CancellationToken::new(), None);
+        let known = NodeInfo { id: "a".into(), addr: "10.0.0.5:7946".into(), ..Default::default() };
+        state.known_nodes.store(Arc::new([("a".to_string(), Arc::new(known))].into_iter().collect()));
+        apply_message(&state, Message::NodeJoin { id: "a".into(), addr: "0.0.0.0:7946".into() }, Some("a"), None).await;
+        assert_eq!(state.known_nodes.load()["a"].addr, "10.0.0.5:7946", "a's known address was replaced by the wildcard");
+        assert!(peer_addrs(&state).await.contains(&"10.0.0.5:7946".to_string()));
+
+        apply_message(&state, Message::NodeJoin { id: "b".into(), addr: "0.0.0.0:7946".into() }, Some("b"), Some("10.0.0.7")).await;
+        assert_eq!(state.known_nodes.load()["b"].addr, "10.0.0.7:7946", "b recorded where it reached us from");
+
+        apply_message(&state, Message::NodeJoin { id: "c".into(), addr: "[::]:7946".into() }, Some("c"), None).await;
+        assert!(!state.known_nodes.load().contains_key("c"), "c recorded at a wildcard");
+    }
+
+    /// A config whose signature doesn't verify (here: a revoked admin's
+    /// certificate around a junk signature) doesn't make the node ask the
+    /// sender for its history: it did, once a minute per peer, for any
+    /// member naming a revoked certificate it had seen in a config.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unverified_config_starts_no_history_catch_up() {
+        let dir = std::env::temp_dir().join(format!("stouter_forged_catch_up_{}_{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { node_id: "n1".into(), admin_cns: vec!["admin".into()], require_signed_config: true, ..Config::default() };
+        let node = crate::state::test_support::tls_state_with(&dir, cfg, String::new());
+        let admin = crate::pki::load_or_create(dir.to_str().unwrap(), "admin").unwrap();
+        let mut held = DynamicConfig { version: 5, ..Default::default() };
+        held.revoked.certs.push(crate::tls::fingerprint_hex(admin.node_cert_der.as_ref()));
+        node.tls.as_ref().unwrap().revocations().set(&held.revoked);
+        *node.dynamic_config.write().await = held;
+
+        // The sender "m", listening where the node would ask it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let m_addr = listener.local_addr().unwrap().to_string();
+        let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = dialled.clone();
+        tokio::spawn(async move {
+            while let Ok((_tcp, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let m = NodeInfo { id: "m".into(), addr: m_addr, ..Default::default() };
+        node.known_nodes.store(Arc::new([("m".to_string(), Arc::new(m))].into_iter().collect()));
+
+        // v99, "signed" by the revoked admin: the certificate is real (any
+        // member has seen it in configs), the signature is junk.
+        let mut forged = crate::signing::sign(&DynamicConfig { version: 99, ..Default::default() }, &crate::signing::Signer::from_material(&admin).unwrap()).unwrap();
+        forged.signature.as_mut().unwrap().signature = "3006020101020101".into();
+        assert!(crate::signing::verify(&forged, node.tls.as_deref().unwrap(), &["admin".to_string()]).is_err(), "the signature doesn't verify");
+
+        let adoption = adopt_from_peer(&node, forged.clone(), "test", Some("m")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let asked = node.history_catch_ups.lock().unwrap().contains_key("m");
+        let connections = dialled.load(std::sync::atomic::Ordering::SeqCst);
+        // Bounded: a second one within the minute doesn't ask again.
+        let _ = adopt_from_peer(&node, forged, "test", Some("m")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let connections_after_second = dialled.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(adoption, Adoption::NotAdopted);
+        assert!(!asked && connections == 0, "an unverified config made the node ask m for its history ({connections} connection(s); after a second one: {connections_after_second})");
     }
 
     /// A config of `pad` bytes or so.
@@ -3200,14 +3283,14 @@ mod tests {
     async fn only_a_node_itself_may_announce_its_join_or_leave() {
         let state = state_for("sub");
         let join = |id: &str| Message::NodeJoin { id: id.into(), addr: format!("{id}:1") };
-        apply_message(&state, join("a"), Some("mallory")).await;
+        apply_message(&state, join("a"), Some("mallory"), None).await;
         assert!(!state.known_nodes.load().contains_key("a"), "join for someone else");
-        apply_message(&state, join("a"), Some("a")).await;
+        apply_message(&state, join("a"), Some("a"), None).await;
         assert!(state.known_nodes.load().contains_key("a"));
 
-        apply_message(&state, Message::NodeLeave { id: "a".into(), heartbeat: 9, record: None }, Some("mallory")).await;
+        apply_message(&state, Message::NodeLeave { id: "a".into(), heartbeat: 9, record: None }, Some("mallory"), None).await;
         assert!(state.known_nodes.load().contains_key("a"), "leave for someone else");
-        apply_message(&state, Message::NodeLeave { id: "a".into(), heartbeat: 9, record: None }, Some("a")).await;
+        apply_message(&state, Message::NodeLeave { id: "a".into(), heartbeat: 9, record: None }, Some("a"), None).await;
         assert!(!state.known_nodes.load().contains_key("a"));
 
         // Gossip still carrying its pre-leave heartbeat doesn't re-add it.
@@ -3266,7 +3349,7 @@ mod tests {
         for order in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
             let state = state_for("x");
             for config in order {
-                apply_message(&state, Message::ConfigUpdate { config }, None).await;
+                apply_message(&state, Message::ConfigUpdate { config }, None, None).await;
             }
             assert_eq!(*state.dynamic_config.read().await, b);
         }
@@ -3413,16 +3496,16 @@ mod tests {
         known.insert("n2".to_string(), NodeInfo { id: "n2".into(), addr: addr.clone(), ..Default::default() });
         n1.known_nodes.store(Arc::new(known.into_iter().map(|(id, n)| (id, Arc::new(n))).collect()));
 
-        apply_message(&n1, Message::ConfigUpdate { config: v8.clone() }, Some("n0")).await;
+        apply_message(&n1, Message::ConfigUpdate { config: v8.clone() }, Some("n0"), None).await;
         assert_eq!(n1.dynamic_config.read().await.version, 6, "n0 can't help");
-        apply_message(&n1, Message::ConfigUpdate { config: v8.clone() }, Some("n2")).await;
+        apply_message(&n1, Message::ConfigUpdate { config: v8.clone() }, Some("n2"), None).await;
         let caught_up = async {
             while n1.dynamic_config.read().await.version < 7 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
         tokio::time::timeout(Duration::from_secs(10), caught_up).await.expect("took v7 from n2's history");
-        apply_message(&n1, Message::ConfigUpdate { config: v8 }, Some("n2")).await;
+        apply_message(&n1, Message::ConfigUpdate { config: v8 }, Some("n2"), None).await;
         let held = n1.dynamic_config.read().await.clone();
         assert_eq!((held.version, service_names(&held)), (8, vec!["api".to_string(), "rob-added".into()]));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3450,7 +3533,7 @@ mod tests {
                 let mut n = i * 1000;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     n += 1;
-                    apply_message(&node, Message::ConfigUpdate { config: bogus(n) }, Some(&peer)).await;
+                    apply_message(&node, Message::ConfigUpdate { config: bogus(n) }, Some(&peer), None).await;
                 }
             }));
         }
@@ -3471,9 +3554,9 @@ mod tests {
 
         // The same one again isn't checked again.
         let again = bogus(0);
-        apply_message(&c.node, Message::ConfigUpdate { config: again.clone() }, Some("m")).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: again.clone() }, Some("m"), None).await;
         let refused = c.node.refused_configs.lock().unwrap().len();
-        apply_message(&c.node, Message::ConfigUpdate { config: again }, Some("m")).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: again }, Some("m"), None).await;
         assert_eq!(c.node.refused_configs.lock().unwrap().len(), refused, "remembered, not checked again");
         let _ = std::fs::remove_dir_all(&c.dir);
     }
@@ -3483,10 +3566,10 @@ mod tests {
         let c = signed_cluster();
         let v2 = DynamicConfig { version: 2, ..named_services(&["api", "new"]) };
         for refused in [v2.clone(), signed_by(&c.mallory, &v2)] {
-            apply_message(&c.node, Message::ConfigUpdate { config: refused }, None).await;
+            apply_message(&c.node, Message::ConfigUpdate { config: refused }, None, None).await;
             assert_eq!(c.node.dynamic_config.read().await.version, 1);
         }
-        apply_message(&c.node, Message::ConfigUpdate { config: signed_by(&c.admin, &v2) }, None).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: signed_by(&c.admin, &v2) }, None, None).await;
         let dc = c.node.dynamic_config.read().await.clone();
         assert_eq!((dc.version, service_names(&dc)), (2, vec!["api".into(), "new".into()]));
         assert!(dc.signature.is_some(), "kept, to relay");
@@ -3502,7 +3585,7 @@ mod tests {
         let c = signed_cluster();
         let admin_short = crate::pki::load_or_create_with(c.dir.to_str().unwrap(), "admin", ::time::Duration::seconds(2)).unwrap();
         let v2 = signed_by(&admin_short, &DynamicConfig { version: 2, changed_by: "admin".into(), ..named_services(&["api", "new"]) });
-        apply_message(&c.node, Message::ConfigUpdate { config: v2.clone() }, None).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: v2.clone() }, None, None).await;
         assert_eq!(c.node.dynamic_config.read().await.version, 2);
 
         // A second node of the cluster, still at version 1.
@@ -3518,13 +3601,13 @@ mod tests {
         let n2 = crate::state::test_support::tls_state_with(&c.dir, cfg2, path2);
         tokio::time::sleep(Duration::from_secs(3)).await;
         let relayed = c.node.dynamic_config.read().await.clone();
-        apply_message(&n2, Message::ConfigUpdate { config: relayed }, None).await;
+        apply_message(&n2, Message::ConfigUpdate { config: relayed }, None, None).await;
         assert_eq!(n2.dynamic_config.read().await.version, 2, "n2 takes the cluster's config");
 
         // But the expired key signs nothing new that counts: dated now, its
         // certificate isn't valid...
         let v3 = signed_by(&admin_short, &DynamicConfig { version: 3, changed_by: "admin".into(), ..named_services(&["api"]) });
-        apply_message(&n2, Message::ConfigUpdate { config: v3 }, None).await;
+        apply_message(&n2, Message::ConfigUpdate { config: v3 }, None, None).await;
         assert_eq!(n2.dynamic_config.read().await.version, 2);
         // ...and dated back into its life, a node that has caught up after
         // starting refuses it, as does a push.
@@ -3533,7 +3616,7 @@ mod tests {
         let back = DynamicConfig { version: 3, changed_by: "admin".into(), ..named_services(&["api", "backdoor"]) };
         let back = crate::signing::sign_at(&back, &signer, signed_v2_at).unwrap();
         *n2.catch_up_until.lock().unwrap() = std::time::Instant::now();
-        apply_message(&n2, Message::ConfigUpdate { config: back.clone() }, None).await;
+        apply_message(&n2, Message::ConfigUpdate { config: back.clone() }, None, None).await;
         assert_eq!(n2.dynamic_config.read().await.version, 2, "a running node refuses it");
         let current = n2.dynamic_config.read().await.clone();
         let pushed = accept_push(&n2, &current, back.clone(), 2).expect_err("refused");
@@ -3632,10 +3715,10 @@ mod tests {
         let y = DynamicConfig { version: 2, changed_by: "admin".into(), ..named_services(&["api", "web"]) };
         let y = crate::signing::sign_at(&y, &signer, now).unwrap();
         // n1 got y first, n2 got x first; then each hears the other.
-        apply_message(&c.node, Message::ConfigUpdate { config: y.clone() }, None).await;
-        apply_message(&n2, Message::ConfigUpdate { config: x.clone() }, None).await;
-        apply_message(&c.node, Message::ConfigUpdate { config: x.clone() }, None).await;
-        apply_message(&n2, Message::ConfigUpdate { config: y.clone() }, None).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: y.clone() }, None, None).await;
+        apply_message(&n2, Message::ConfigUpdate { config: x.clone() }, None, None).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: x.clone() }, None, None).await;
+        apply_message(&n2, Message::ConfigUpdate { config: y.clone() }, None, None).await;
         let (a, b) = (c.node.dynamic_config.read().await.clone(), n2.dynamic_config.read().await.clone());
         assert_eq!(a, b, "one config at version 2 everywhere");
         // The signer's certificate is valid, so neither is refused as
@@ -3653,8 +3736,8 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let side_b = DynamicConfig { version: 2, changed_by: "admin".into(), ..named_services(&["api", "b"]) };
         let side_a = DynamicConfig { version: 3, changed_by: "admin".into(), ..named_services(&["api", "a", "a2"]) };
-        apply_message(&c.node, Message::ConfigUpdate { config: crate::signing::sign_at(&side_b, &signer, now).unwrap() }, None).await;
-        apply_message(&c.node, Message::ConfigUpdate { config: crate::signing::sign_at(&side_a, &signer, now - 7200).unwrap() }, None).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: crate::signing::sign_at(&side_b, &signer, now).unwrap() }, None, None).await;
+        apply_message(&c.node, Message::ConfigUpdate { config: crate::signing::sign_at(&side_a, &signer, now - 7200).unwrap() }, None, None).await;
         let held = c.node.dynamic_config.read().await.clone();
         assert_eq!((held.version, service_names(&held)), (3, vec!["api".to_string(), "a".into(), "a2".into()]));
     }
@@ -3767,7 +3850,7 @@ mod tests {
         assert!(state.forgotten_addrs().is_empty());
 
         // A node that left on purpose isn't retried.
-        apply_message(&state, Message::NodeLeave { id: "dead".into(), heartbeat: 7, record: None }, Some("dead")).await;
+        apply_message(&state, Message::NodeLeave { id: "dead".into(), heartbeat: 7, record: None }, Some("dead"), None).await;
         assert!(state.forgotten_addrs().is_empty());
     }
 
@@ -4512,7 +4595,7 @@ mod tests {
         // last record.
         let left = crate::config::NodeRecord { id: "x".into(), addr: "x:1".into(), heartbeat: 11, left: true, ..Default::default() };
         let last = crate::signing::sign_node(&left, &x).unwrap();
-        apply_message(&sub, Message::NodeLeave { id: "x".into(), heartbeat: 11, record: Some(last) }, Some("x")).await;
+        apply_message(&sub, Message::NodeLeave { id: "x".into(), heartbeat: 11, record: Some(last) }, Some("x"), None).await;
         assert!(!sub.known_nodes.load().contains_key("x"));
 
         // A NAT'd node that still has x syncs with `sub`: the reply tells it.
@@ -4638,7 +4721,7 @@ mod tests {
             assert!(sub.known_nodes.load()["x"].signed.is_some());
             let left = crate::config::NodeRecord { id: "x".into(), heartbeat: 11, left: true, ..Default::default() };
             let last = with_record.then(|| crate::signing::sign_node(&left, &x).unwrap());
-            apply_message(&sub, Message::NodeLeave { id: "x".into(), heartbeat: 11, record: last }, Some("x")).await;
+            apply_message(&sub, Message::NodeLeave { id: "x".into(), heartbeat: 11, record: last }, Some("x"), None).await;
             assert!(!sub.known_nodes.load().contains_key("x"));
 
             merge_sync(&sub, None, vec![fake(12)], vec![], &from_m).await;

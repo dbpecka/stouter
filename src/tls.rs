@@ -388,6 +388,8 @@ pub struct TlsContext {
     /// Checks a certificate chains to the cluster CA and isn't revoked, as
     /// for a client connecting; also used to check who signed a config.
     cert_verifier: Arc<dyn ClientCertVerifier>,
+    /// The cluster CA's check alone, without the revocation list.
+    chain_verifier: Arc<dyn ClientCertVerifier>,
     revocations: Arc<Revocations>,
     identity: Arc<Identity>,
 }
@@ -441,12 +443,11 @@ impl TlsContext {
         });
 
         // Server: require clients to present a cert signed by the cluster CA.
-        let client_verifier: Arc<dyn ClientCertVerifier> = Arc::new(ClientVerifier {
-            inner: rustls::server::WebPkiClientVerifier::builder(root_store.clone())
-                .build()
-                .map_err(|e| anyhow::anyhow!("build client verifier: {e}"))?,
-            revocations: revocations.clone(),
-        });
+        let chain_verifier: Arc<dyn ClientCertVerifier> = rustls::server::WebPkiClientVerifier::builder(root_store.clone())
+            .build()
+            .map_err(|e| anyhow::anyhow!("build client verifier: {e}"))?;
+        let client_verifier: Arc<dyn ClientCertVerifier> =
+            Arc::new(ClientVerifier { inner: chain_verifier.clone(), revocations: revocations.clone() });
         let mut server_config = rustls::ServerConfig::builder()
             .with_client_cert_verifier(client_verifier.clone())
             .with_cert_resolver(identity.clone());
@@ -480,6 +481,7 @@ impl TlsContext {
             connector: tokio_rustls::TlsConnector::from(Arc::new(client_config)),
             server_name,
             cert_verifier: client_verifier,
+            chain_verifier,
             revocations,
             identity,
         })
@@ -554,6 +556,16 @@ impl TlsContext {
         self.cert_verifier
             .verify_client_cert(cert, &[], at)
             .map_err(|e| anyhow::anyhow!("certificate not valid for this cluster: {e}"))?;
+        Ok(leaf_cn(Some(std::slice::from_ref(cert))))
+    }
+
+    /// Whether `cert` was issued by the cluster CA and valid at `at`,
+    /// whatever this node's revocation list says (for a revocation the
+    /// cluster may have lifted since); its Common Name.
+    pub fn issued_by_cluster_ca_at(&self, cert: &CertificateDer<'_>, at: UnixTime) -> Result<Option<String>> {
+        self.chain_verifier
+            .verify_client_cert(cert, &[], at)
+            .map_err(|e| anyhow::anyhow!("certificate not issued by this cluster's CA: {e}"))?;
         Ok(leaf_cn(Some(std::slice::from_ref(cert))))
     }
 
