@@ -749,3 +749,95 @@ and runs as root; every cluster shares the `stouter:latest` tag;
 `--label`/`--meta` replace the whole map; `keep_pushed` treats `tlsDir: ""`
 as set; a read-only config directory makes every start "first start
 alone"; history catch-up is triggered by an unverified config (bounded).
+
+# Seventh review, of main at c1bc8d4: the sixth review's unconfirmed leads
+
+Three reviews (HTTP proxy; cluster state; CLI, deploy and Docker) checked
+each lead left unconfirmed by the sixth review, and #56's known limit. Each
+finding below has a failing test or script (kept in the worktrees
+`~/work/r7-proxy`, `r7-cluster`, `r7-ops`), run again here. Numbered on.
+
+## Medium
+
+- [ ] **112. An offline edit is lost when the node catches up from a peer that is itself behind:**
+  the edit is taken on the lagging peer's config, that peer's sync digest
+  then counts as "held" (`note_peer_holds` clears `own_change`), and the
+  cluster's newer config replaces it with no `.unapplied` copy. With
+  `requireSignedConfig` there is no carry at all (`note_own_change` returns
+  early). Tests: `review7_offline_edit_acknowledged_by_a_lagging_peer_survives_the_clusters_newer_config`,
+  `review7_signed_offline_edit_taken_on_a_lagging_peer_is_not_lost_silently`
+  (control `..._caught_up_with_an_up_to_date_peer_is_set_aside` passes).
+  Fix: don't count as caught up (nor as held) while a peer is known to hold
+  a higher version; set a dropped signed own edit aside as `.unapplied`.
+- [ ] **113. With a read-only config directory every start is a "first start",** so a CLI
+  change made while the daemon was stopped is taken at the file's version
+  (bypassing #31/#51) and lost to the cluster's tie-break, no `.unapplied`:
+  the config file still saves (in place), but `<config>.state` and
+  `.history` can't be created. Script: `r7-cluster/review7/readonly-dir.sh`.
+  Fix: when they can't be written, treat the file's config as an offline
+  edit (or refuse to start); warn loudly either way.
+- [ ] **114. The HTTP ports have no header-read timeout and no connection cap:** `serve_http1`
+  sets no hyper timer, so hyper's 30 s `header_read_timeout` is silently
+  off; a silent or slow-loris client holds its task, fd and an `in_flight`
+  entry forever (test: still connected after 606 s, 50/50 silent clients
+  open). HTTP connections take a backend slot only per request, so nothing
+  bounds idle ones. Test: `review7_http_port_disconnects_a_client_that_never_finishes_its_headers`.
+  Fix: `.timer(TokioTimer::new())` and an explicit header timeout; a
+  per-listener connection cap.
+- [ ] **115. A GET on a pooled keep-alive connection the backend just closed gets a 502:**
+  hyper-util retries only requests never sent; one written to a reused
+  connection that closes first lands in the `Err` branch (http.rs ~435) and
+  is never retried, on the same node or another. A race at each backend
+  keep-alive timeout. Tests: `review7_a_get_on_a_pooled_connection_closed_by_the_far_side_is_retried`,
+  `review7_a_get_on_a_reset_keepalive_isnt_moved_to_another_node`.
+  Fix: for idempotent methods with a replayable body, retry such an error
+  once on a fresh connection, then the next node.
+- [ ] **116. deploy.sh and docker-create.sh judge `tlsDir` by its text:** `config/../tls`,
+  `config/sub/../../tls`, or a `config/tls` symlink out of the directory are
+  neither mounted nor warned about, so the CA lives in the container and the
+  next deploy makes a new one no node trusts; `sub/../tls` and
+  `../config/tls` are warned about though mounted. Script:
+  `r7-ops/review-ops-repro/tlsdir-mounts.sh`. Fix: resolve both paths
+  (`realpath -m`, symlinks) before comparing, and mount the resolved one.
+- [ ] **117. Every cluster on a Docker host shares the `stouter:latest` tag:** building for one
+  cluster changes what every other gets on its next recreate (`deploy.sh -r`,
+  docker-create.sh) and pre-deploy check; the old image loses its tag (no
+  rollback). Restarts keep their image. stouter-test and stouter-prod on this
+  host share one. Script: `r7-ops/review-ops-repro/shared-tag.sh`. Fix: tag
+  per cluster and version (`stouter-<cluster>:<sha>`, `:current`).
+
+## Low
+
+- [ ] **118. A status retry keeps the first node's `maxConnections` slot** (and its unread
+  response, so its pooled connection) until the retry ends: with tight
+  limits, a concurrent request gets a spurious 503 `circuit_open`. Test:
+  `review7_a_status_retry_frees_the_first_nodes_slot`. Fix: keep only the
+  fallback's status, headers and a small buffered body; drop the slot.
+- [ ] **119. `NodeJoin` records a wildcard address as sent:** `init` with a wildcard bind
+  announces `0.0.0.0:port`; receivers store it for a new node and even let
+  it replace a good known address, so they stop dialling it until its next
+  sync rewrites it. Tests: `review7_node_join_wildcard_is_not_recorded_for_a_new_node`,
+  `review7_node_join_wildcard_does_not_replace_a_known_address`. Fix:
+  rewrite with the connection's host as syncs do; never replace a real
+  address with a wildcard.
+- [ ] **120. An unverified config can start a history catch-up:** `revocation_lifted_by`
+  runs before `verify_unlocked` and reads only the claimed signer cert.
+  Bounded: once per peer per minute, the sender only, at most 21 requests.
+  Test: `review7_unverified_config_does_not_start_a_history_catch_up`.
+  Fix: verify the signature and chain before starting one.
+- [ ] **121. `tlsDir: ""` counts as set:** `keep_pushed` treats a CLI file with a nodeId
+  and a blank tlsDir as a node's and doesn't keep the pushed config (the
+  revocation isn't recorded); `init`, `load_cli_material` and
+  `cli_tls_context` use "" as a directory too (code reading). Test:
+  `review_keep_pushed_takes_an_empty_tls_dir_as_set`. Fix: `tls_path`
+  returns `None` for a blank value; use it everywhere.
+- [ ] **122. `--label`/`--meta` replace the instance's whole map,** while README says
+  `service add` on an existing instance "changes only what it is given": an
+  existing label is silently dropped. Test:
+  `review_service_add_label_replaces_the_whole_map`. Fix: merge (with a way
+  to remove a key), or document the replacement.
+- [ ] **123. The Dockerfile builds without `--locked` and runs as root:** a stale
+  Cargo.lock (an uncommitted Cargo.toml edit, which deploy.sh uploads) builds
+  with dependency versions CI never ran; no `USER` in the runtime stage.
+  Script: `r7-ops/review-ops-repro/unlocked-build.sh`. Fix: `--locked`; a
+  non-root user owning the config and tlsDir.
