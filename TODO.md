@@ -854,3 +854,79 @@ finding below has a failing test or script (kept in the worktrees
   non-root user owning the config and tlsDir.
 
   Fixed: the Dockerfile builds with `--locked` and runs as uid/gid 10001 (with `cap_net_bind_service` on the binary for ports below 1024); deploy.sh and docker-create.sh give the config directory and the resolved tlsDir to the user the image says it runs as (none for an older root image). deploy-scripts.sh checks the ownership; deploy-host.sh that the container runs as 10001.
+
+# Eighth review, of main at 6ccac66
+
+Four reviews (data plane; cluster state; identity and security; CLI,
+operations and Docker), weighted to what changed since the sixth. Each
+finding has a failing test or script (kept in the worktrees
+`~/work/r8-dataplane`, `r8-cluster`, `r8-identity`, `r8-ops`), run again
+here. Numbered on.
+
+## Medium
+
+- [ ] **124. One member's answer makes renewal ask it first for ever:** `ask_for_cert`
+  stores the answering peer as `last_issuer` before `renew()` checks the
+  certificate it sent, and the first answer ends an attempt. A member that
+  answers once (the CA node rate-limiting, or down a moment) with its own
+  certificate is asked first, and only, from then on: 0 of 10 renewals
+  reach the CA node; with a short certLifetime the node is cut off. Test:
+  `renew::tests::review8_a_member_answering_junk_once_blocks_every_later_renewal`.
+  Fix: check the answer (our CN, the cluster CA, the CSR's key) in
+  `ask_for_cert`, set `last_issuer` only then, and ask the next peer on a
+  bad one.
+- [ ] **125. A non-hex answer ends the renewal attempt:** `unhex(&cert)?` returns
+  before the remaining peers (the CA node among them) are asked: about half
+  the attempts fail while one member answers junk. Test:
+  `renew::tests::review8_a_non_hex_answer_ends_the_attempt_before_the_ca_node_is_asked`.
+  Fix: as #124, skip the peer.
+- [ ] **126. A client that stops sending its request body is never disconnected:**
+  `RequestBody::prepare` collects a declared body (up to 64 KiB) with no
+  deadline, after #114's header timeout has stopped; the connection keeps
+  its `ConnectionCap` place and drain entry (still connected after 606 s).
+  4096 such clients lock a port. Test:
+  `subscribe::http::tests::review8_a_client_that_stops_sending_its_declared_body_is_disconnected`.
+  Fix: a deadline (or idle timeout) on reading the body, answering 408.
+- [ ] **127. A change removed on purpose through another node comes back:** a change
+  made here counts as held only once a peer's sync digest says so (every
+  10 s); an admin removing it through another node before then makes a v8
+  this node takes as "made without" it, and makes it again as v9: the
+  removal is undone cluster-wide, with a warning here. Same for a quick
+  `service remove`, rollback, or unrevoke. Test:
+  `gossip::offline_edit_on_a_lagging_peer::review8_a_change_removed_on_purpose_through_another_node_is_not_made_again`.
+  Fix: tell a config made on the change from one made without it (it
+  carries what it was built on, or the change's pieces it touches), and
+  set aside rather than remake when unsure.
+- [ ] **128. The daemon starts though it can't write its config, `.state` or `.history`:**
+  `check_state_dir` (#113) only checks a new file can be created; existing
+  root-owned files (an upgrade from the root image, following its error
+  message's own advice) leave the daemon unable to save changes, history or
+  incarnation, warning only. Test:
+  `state::tests::review8_check_state_dir_passes_with_unwritable_state_files`.
+  Fix: open each existing file for writing too, naming the one that fails;
+  the message to say `chown -R`.
+
+## Low
+
+- [ ] **132. The image can't start with `--cap-drop ALL`** (#123): the binary's
+  `cap_net_bind_service=+ep` (effective bit) makes the kernel refuse to run
+  it when that capability can't be had, even binding no low port
+  (`exec ...: operation not permitted`): compose `cap_drop: [ALL]` or a k8s
+  securityContext dropping ALL never starts. Script:
+  `r8-ops/review8/cap-drop.sh <image>`. Fix: `+p` only, raised to effective
+  at startup when a port below 1024 is bound; or document `--cap-add`.
+- [ ] **129. A held change that loses a same-version tie is dropped from the cluster:**
+  `carry_own_change` sets a held change aside whenever the incoming config
+  lacks it, a tie's winner included, which can't have been made on it.
+  Test: `gossip::offline_edit_on_a_lagging_peer::review8_a_held_change_that_loses_a_tie_is_made_again`.
+  Fix: at the same version, treat it as not held (make it again; set aside
+  only on a conflict).
+- [ ] **130. `service_is_http` scans the whole service index:** once per connection
+  on a service port and per `httpListen` request (#105 left it out): 0.5 ms
+  (debug) with 20000 instances. Test:
+  `subscribe::proxy::tests::review8_service_is_http_doesnt_scan_every_instance_in_the_cluster`.
+  Fix: read the protocol from `instances_by_service`.
+- [ ] **131. `docker-create.sh` fails for a non-root user even when ownership is right**
+  (#123): `own()` always runs `chown -R`. Script:
+  `r8-ops/review8/create-nonroot.sh`. Fix: chown only what isn't the
+  image user's already; fail only if that's needed and refused.
