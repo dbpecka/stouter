@@ -136,6 +136,20 @@ setup tls "$LINK"; rm -f "$W/chown.log"
 (cd "$C" && STOUTER_IMAGE=stouter bash "$REPO/docker-create.sh" "$C" >/dev/null 2>&1)
 check "docker-create: the config directory is the image's user's" chowned "$C"
 check "docker-create: the tlsDir it resolves to too" chowned "$W/srv/disk/tls"
+# Run by a user who isn't root (chown refused) on directories already the
+# image's user's (here, this user's): nothing to change, and it goes on.
+setup tls "$LINK"; echo "$(id -u):$(id -g)" > "$W/user"; rm -f "$W/chown.log" "$LOG"
+mv "$W/bin/chown" "$W/chown.ok"
+printf '#!/bin/sh\necho "$*" >> "%s/chown.log"\necho "chown: Operation not permitted" >&2\nexit 1\n' "$W" > "$W/bin/chown"; chmod +x "$W/bin/chown"
+(cd "$C" && STOUTER_IMAGE=stouter bash "$REPO/docker-create.sh" "$C" >/dev/null 2>&1)
+check "docker-create, not as root, on directories already the image user's: goes on" grep -q '^run -d' "$LOG"
+check "  changing no owner" test ! -e "$W/chown.log"
+# Something there that isn't: it must chown, and says so when it can't.
+setup tls "$LINK"; echo "$(( $(id -u) + 1 )):0" > "$W/user"; rm -f "$W/chown.log" "$LOG"
+out=$(cd "$C" && STOUTER_IMAGE=stouter bash "$REPO/docker-create.sh" "$C" 2>&1)
+check "  but refuses when an owner must change and can't" bash -c "! grep -q '^run -d' '$LOG'"
+check "  saying why" grep -q "must belong to" <<< "$out"
+mv "$W/chown.ok" "$W/bin/chown"
 rm -f "$W/user" "$W/chown.log"
 setup tls
 echo pw | "$REPO/deploy.sh" -r user@host >/dev/null 2>&1

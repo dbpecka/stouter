@@ -921,12 +921,12 @@ here. Numbered on.
   Test: `gossip::offline_edit_on_a_lagging_peer::review8_a_held_change_that_loses_a_tie_is_made_again`.
   Fix: at the same version, treat it as not held (make it again; set aside
   only on a conflict).
-- [ ] **130. `service_is_http` scans the whole service index:** once per connection
+- [x] **130. `service_is_http` scans the whole service index:** once per connection
   on a service port and per `httpListen` request (#105 left it out): 0.5 ms
   (debug) with 20000 instances. Test:
   `subscribe::proxy::tests::review8_service_is_http_doesnt_scan_every_instance_in_the_cluster`.
   Fix: read the protocol from `instances_by_service`.
-- [ ] **131. `docker-create.sh` fails for a non-root user even when ownership is right**
+- [x] **131. `docker-create.sh` fails for a non-root user even when ownership is right**
   (#123): `own()` always runs `chown -R`. Script:
   `r8-ops/review8/create-nonroot.sh`. Fix: chown only what isn't the
   image user's already; fail only if that's needed and refused.
@@ -942,3 +942,7 @@ opens the config, `.state` and `.history` to write, naming the one it
 can't); #132 (`setcap +p`, raised to effective at start by
 `io::raise_bind_capability`; `docker-stop.sh` checks port 80 as uid 10001
 and a start with `--cap-drop ALL`).
+#130: `service_is_http` reads `instances_by_service` (each instance now
+carries its protocol). #131: `docker-create.sh` chowns only if something
+there isn't the image user's (by uid) already; `deploy-scripts.sh` checks
+it, run by a user whose chown is refused.

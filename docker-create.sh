@@ -20,8 +20,17 @@ IMAGE="${STOUTER_IMAGE:-stouter}"
 # The user the image runs as (not root, in images that say so) must own
 # the config directory and tlsDir: it writes there.
 owner=$(docker image inspect -f '{{.Config.User}}' "$IMAGE" 2>/dev/null || true)
+# Only if something there isn't that user's already: a user who isn't root
+# (in the docker group) can create a container on directories set up for
+# it, as before the image ran as its own user. (A user by name, not
+# number, can't be checked here: chowned regardless.)
 own() {
-  [[ -z "$owner" ]] || chown -R "$owner" "$1" ||
+  [[ -n "$owner" ]] || return 0
+  local uid=${owner%%:*}
+  if [[ "$uid" =~ ^[0-9]+$ ]] && [[ -z "$(find "$1" ! -uid "$uid" -print -quit 2>/dev/null)" ]]; then
+    return 0
+  fi
+  chown -R "$owner" "$1" ||
     { echo "error: $1 must belong to $owner, the user $IMAGE runs as (run this as root)" >&2; exit 1; }
 }
 own "$CONFIG_DIR"

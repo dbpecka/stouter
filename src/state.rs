@@ -1297,6 +1297,7 @@ pub struct Instance {
     pub max_connections: Option<u32>,
     pub request_timeout: Option<Duration>,
     pub labels: Arc<std::collections::BTreeMap<String, String>>,
+    pub protocol: crate::config::Protocol,
 }
 
 /// `index`'s instances by service name, sorted by node id.
@@ -1314,6 +1315,7 @@ fn by_service(index: &HashMap<(String, String), Service>) -> HashMap<String, Vec
                 .request_timeout_ms
                 .map(|ms| Duration::from_millis(ms.max(crate::config::MIN_REQUEST_TIMEOUT_MS))),
             labels: Arc::new(svc.labels.clone()),
+            protocol: svc.protocol,
         });
     }
     for instances in by_service.values_mut() {

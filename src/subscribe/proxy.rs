@@ -213,11 +213,14 @@ pub(super) fn note_tunnel_failure(
 }
 
 /// Whether `service_name` should be proxied as HTTP: every instance must say
-/// so, so a half-migrated service falls back to byte forwarding.
+/// so, so a half-migrated service falls back to byte forwarding. Asked per
+/// connection (and per `httpListen` request): reads the service's own
+/// instances, not every one in the cluster.
 pub(super) fn service_is_http(service_name: &str, state: &SharedState) -> bool {
-    let idx = state.service_index.load();
-    let mut instances = idx.iter().filter(|((_, svc), _)| svc == service_name).peekable();
-    instances.peek().is_some() && instances.all(|(_, svc)| svc.protocol == Protocol::Http)
+    let by_service = state.instances_by_service.load();
+    by_service
+        .get(service_name)
+        .is_some_and(|instances| !instances.is_empty() && instances.iter().all(|i| i.protocol == Protocol::Http))
 }
 
 /// Find the nodes hosting a given service, ordered and health-filtered.
@@ -633,6 +636,47 @@ mod tests {
     use super::*;
     use crate::config::{Config, DynamicConfig, Service, ServiceGroup, ServiceHealth};
     use tokio_util::sync::CancellationToken;
+
+    /// `service_is_http`, asked for every connection a service's port
+    /// accepts and every request `httpListen` dispatches, reads only that
+    /// service's instances: its time doesn't grow with the cluster's other
+    /// services. It scanned the whole index (100 ms per 200 checks with
+    /// 20000 other instances, debug, against 38 us with none). Relative,
+    /// with wide slack, so a slow machine doesn't fail it.
+    #[test]
+    fn service_is_http_doesnt_scan_every_instance_in_the_cluster() {
+        let make = |others: usize| {
+            let mut services: Vec<serde_json::Value> =
+                vec![serde_json::json!({"name": "api", "nodeId": "n0", "nodePort": 80, "protocol": "http"})];
+            for i in 0..others {
+                services.push(serde_json::json!({"name": format!("svc{i}"), "nodeId": format!("n{}", i % 50), "nodePort": 80}));
+            }
+            let cfg = Config {
+                node_id: "sub".into(),
+                mode: crate::config::Mode::Subscribe,
+                dynamic_config: serde_json::from_value(serde_json::json!({
+                    "version": 1, "serviceGroups": [{"name": "g", "services": services}],
+                }))
+                .unwrap(),
+                ..Default::default()
+            };
+            SharedState::new(cfg, String::new(), CancellationToken::new(), None)
+        };
+        let time = |state: &SharedState| {
+            assert!(service_is_http("api", state));
+            let started = Instant::now();
+            for _ in 0..200 {
+                std::hint::black_box(service_is_http(std::hint::black_box("api"), state));
+            }
+            started.elapsed()
+        };
+        let (small, big) = (make(0), make(20_000));
+        let (small_t, big_t) = (time(&small), time(&big));
+        assert!(
+            big_t < small_t * 20 + Duration::from_millis(5),
+            "200 checks took {big_t:?} with 20000 other instances indexed, {small_t:?} with none: a scan of the whole index per connection/request"
+        );
+    }
 
     async fn state_with(nodes: &[(&str, bool, &[&str])]) -> Arc<SharedState> {
         let services = nodes
