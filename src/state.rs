@@ -72,24 +72,34 @@ fn unix_seconds() -> u64 {
 /// as what it last ran, at that version, and meet the cluster's config at
 /// it: one or the other lost without a word (the config file itself is
 /// still written, in place). An error saying so if files can't be created
-/// in that directory.
+/// in that directory, or if the config file, `.state` or `.history` is
+/// there but can't be written: owned by another user (root, after an
+/// upgrade from an image that ran as root), the daemon would start, then
+/// save nothing (changes, history, incarnation), only warning.
 pub fn check_state_dir(config_path: &str) -> anyhow::Result<()> {
     let path = std::path::Path::new(config_path);
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let why = format!(
+        "the daemon keeps {name}, {name}.state and {name}.history there, and without them it can't tell a change \
+         made in {name} while it was stopped from what it last ran (and could lose that change, or another node's); \
+         make the directory and the files in it this user's (`chown -R`)"
+    );
     let probe = dir.join(format!(".{name}.{:016x}.probe", rand::random::<u64>()));
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
-            Ok(())
         }
-        Err(e) => Err(anyhow::anyhow!(
-            "can't create files in {} ({e}): the daemon keeps {name}.state and {name}.history there, and without \
-             them it can't tell a change made in {name} while it was stopped from what it last ran (and could lose \
-             that change, or another node's); make the directory writable for this user",
-            dir.display()
-        )),
+        Err(e) => anyhow::bail!("can't create files in {} ({e}): {why}", dir.display()),
     }
+    // Opened to write, not truncated: nothing changes.
+    for file in [config_path.to_string(), format!("{config_path}.state"), crate::history::path_for(config_path)] {
+        match std::fs::OpenOptions::new().write(true).open(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => anyhow::bail!("can't write {file} ({e}): {why}"),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// This process's incarnation: one above the previous process's (kept in
@@ -1404,8 +1414,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         if !root {
             let err = refused.expect_err("a read-only directory").to_string();
-            assert!(err.contains("stouter.json.history") && err.contains("make the directory writable"), "{err}");
+            assert!(err.contains("stouter.json.history") && err.contains("chown -R"), "{err}");
         }
+    }
+
+    /// A writable directory isn't enough: if its `stouter.json`, `.state`
+    /// or `.history` can't be written (still root's after a move from the
+    /// old root image to uid 10001, with only the directory chowned), the
+    /// daemon won't start, naming the file. It started, and ran unable to
+    /// save its config, history or incarnation, each a warning only.
+    #[cfg(unix)]
+    #[test]
+    fn the_daemon_needs_to_write_its_config_state_and_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("stouter_r8_state_{}_{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("stouter.json");
+        crate::config::Config::default().save(config.to_str().unwrap()).unwrap();
+        let config = config.to_str().unwrap().to_string();
+        std::fs::write(format!("{config}.state"), "{\"incarnation\":1}").unwrap();
+        std::fs::write(format!("{config}.history"), "{\"entries\":[]}").unwrap();
+        check_state_dir(&config).expect("all writable");
+        // Each in turn read-only: refused, naming it. (Root writes anyway.)
+        for f in [config.clone(), format!("{config}.state"), format!("{config}.history")] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let root = std::fs::OpenOptions::new().write(true).open(&f).is_ok();
+            let checked = check_state_dir(&config);
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if !root {
+                let err = checked.expect_err("the daemon starts though it can't write a file it keeps").to_string();
+                assert!(err.contains(&format!("can't write {f} ")) && err.contains("chown -R"), "{err}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

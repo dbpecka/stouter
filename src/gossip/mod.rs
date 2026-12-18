@@ -356,7 +356,7 @@ async fn answer_sync(stream: &mut MeshStream, peer_addr: &str, msg: Message, sta
     if let Message::Sync { have: Some(ours), .. } = &mut reply {
         ours.keep_open = keep;
     }
-    match send_message(stream, &reply).await {
+    match send_noted(stream, &reply, state).await {
         Ok(()) => true,
         Err(e) => {
             debug!("failed to send sync reply: {e}");
@@ -545,7 +545,7 @@ async fn handle_status_request(mut stream: MeshStream, state: Arc<SharedState>) 
         departed: state.departed_ids(),
     };
 
-    if let Err(e) = send_message(&mut stream, &response).await {
+    if let Err(e) = send_noted(&mut stream, &response, &state).await {
         debug!("status: failed to send response: {e}");
     }
 }
@@ -569,7 +569,7 @@ async fn handle_history_request(mut stream: MeshStream, version: Option<u64>, st
         Some(v) => entries.retain(|e| e.version == v),
         None => entries.iter_mut().for_each(|e| e.config = None),
     }
-    if let Err(e) = send_message(&mut stream, &Message::HistoryResponse { entries }).await {
+    if let Err(e) = send_noted(&mut stream, &Message::HistoryResponse { entries }, &state).await {
         debug!("history: failed to send response: {e}");
     }
 }
@@ -962,15 +962,15 @@ async fn sync_with_peer(state: &Arc<SharedState>, addr: &str, want_beats: bool) 
     if let Message::Sync { have: Some(have), .. } = &mut our_sync {
         have.keep_open = true;
     }
-    async fn exchange(stream: &mut MeshStream, msg: &Message) -> Result<Message> {
-        send_message(stream, msg).await?;
+    async fn exchange(stream: &mut MeshStream, msg: &Message, state: &SharedState) -> Result<Message> {
+        send_noted(stream, msg, state).await?;
         recv_message(stream).await
     }
     // The connection the peer kept from the last round, if it still works;
     // else a new one.
     let kept = state.gossip_conns.lock().unwrap().remove(addr);
     let kept = match kept {
-        Some(mut stream) => match time::timeout(KEPT_SYNC_TIMEOUT, exchange(&mut stream, &our_sync)).await {
+        Some(mut stream) => match time::timeout(KEPT_SYNC_TIMEOUT, exchange(&mut stream, &our_sync, state)).await {
             Ok(Ok(reply)) => Some((stream, reply)),
             _ => None,
         },
@@ -987,7 +987,7 @@ async fn sync_with_peer(state: &Arc<SharedState>, addr: &str, want_beats: bool) 
                 state.own_addrs.lock().unwrap().insert(addr.to_string());
                 return Ok(());
             }
-            let reply = exchange(&mut stream, &our_sync).await?;
+            let reply = exchange(&mut stream, &our_sync, state).await?;
             (stream, reply)
         }
     };
@@ -1098,7 +1098,7 @@ pub async fn broadcast_message(state: &Arc<SharedState>, msg: Message) {
 
 async fn send_to_peer(addr: &str, msg: &Message, state: &Arc<SharedState>) -> Result<()> {
     let mut stream = state.connect_mesh(addr, None).await?;
-    send_message(&mut stream, msg).await
+    send_noted(&mut stream, msg, state).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1547,6 +1547,38 @@ fn note_own_change(state: &SharedState, base: &crate::config::DynamicConfig, mad
     *state.own_change.lock().unwrap() = Some(change);
 }
 
+/// `msg` was sent (to a peer, or a CLI): if it carries the change made here,
+/// someone else has seen it, so a newer config without it may have been
+/// made on it, taking it out on purpose (an admin's `service remove` through
+/// another node, a rollback, a pull, edit and push). Such a config used to
+/// count as "made without it" until a peer's sync digest (every 10 s) said
+/// it held the change, and the change was made again on top: the removal
+/// undone cluster-wide. A change no one has seen can't have been taken out
+/// on purpose, and is still made again (see [`carry_own_change`]).
+fn note_shared(state: &SharedState, msg: &Message) {
+    let mut own = state.own_change.lock().unwrap();
+    let Some(own) = own.as_mut().filter(|own| !own.held) else { return };
+    // The version first: hashing a config costs (see `config_hashed`).
+    let is_it = |dc: &crate::config::DynamicConfig| dc.version == own.made.version && config_hash(dc) == own.hash;
+    let shared = match msg {
+        Message::ConfigUpdate { config } | Message::Sync { config, config_elided: false, .. } => is_it(config),
+        Message::StatusResponse { dynamic_config, .. } => is_it(dynamic_config),
+        Message::HistoryResponse { entries } => entries.iter().any(|e| e.config.as_ref().is_some_and(is_it)),
+        _ => false,
+    };
+    if shared {
+        own.held = true;
+    }
+}
+
+/// [`send_message`] for a message that may carry this node's config,
+/// noting it as seen (see [`note_shared`]) once it has gone.
+async fn send_noted(stream: &mut MeshStream, msg: &Message, state: &SharedState) -> Result<()> {
+    send_message(stream, msg).await?;
+    note_shared(state, msg);
+    Ok(())
+}
+
 /// A peer's sync digest says it holds this config: if it is the change made
 /// here, a newer config without it may have been made on top of it. (Only
 /// noted: the peer may itself be behind the cluster, which made its newer
@@ -1585,7 +1617,10 @@ fn carry_own_change(
     let merged = incoming.rebase_edit(&own.base, &own.made);
     match merged {
         Some(merged) if merged.same_settings(&incoming) => incoming,
-        Some(_) if own.held || state.config.require_signed_config => {
+        // At the same version (another config, that won the tie) it can't
+        // have been made on the change, held or not: made again, as one no
+        // one saw (it was set aside, and gone from the cluster's config).
+        Some(_) if (own.held && incoming.version > own.made.version) || state.config.require_signed_config => {
             set_aside_own_change(state, path, &own.made, &incoming);
             incoming
         }
@@ -5159,4 +5194,85 @@ mod offline_edit_on_a_lagging_peer {
             held.version, names(&held), file.version, names(&file)
         );
     }
+
+    /// A change made here (v7, adding "mine"), broadcast to peer b, then
+    /// removed on purpose by an admin through b (v8, made on v7) before any
+    /// sync digest from b: v8 is taken as is, the change set aside (with a
+    /// warning) rather than made again. It was made again as v9, newer than
+    /// everyone's v8: the removal undone cluster-wide.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_removed_on_purpose_through_another_node_is_not_made_again() {
+        let dir = temp_dir("removed");
+        let path = dir.join("stouter.json").to_str().unwrap().to_string();
+        // b, a peer, answering gossip.
+        let b = crate::state::test_support::tls_state(&dir, "b");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = listener.local_addr().unwrap().to_string();
+        let server = b.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, peer)) = listener.accept().await {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    if let Ok(mesh) = server.tls_accept(tcp).await {
+                        dispatch_connection(mesh, peer.to_string(), server).await;
+                    }
+                });
+            }
+        });
+        let v6 = DynamicConfig { version: 6, ..services(&["api"]) };
+        let cfg = Config { node_id: "me".into(), known_nodes: vec![b_addr], dynamic_config: v6.clone(), ..Config::default() };
+        cfg.save(&path).unwrap();
+        let state = crate::state::test_support::tls_state_with(&dir, cfg, path.clone());
+        // v7 made here (as the admin RPC makes it), and broadcast: b takes it.
+        let v7 = DynamicConfig { version: 7, changed_by: "me".into(), ..services(&["api", "mine"]) };
+        *state.dynamic_config.write().await = v7.clone();
+        note_own_change(&state, &v6, &v7);
+        broadcast_message(&state, Message::ConfigUpdate { config: v7.clone() }).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while b.dynamic_config.read().await.version != 7 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("b took v7");
+        // An admin removes "mine" through b: v8, made on v7.
+        let v8 = DynamicConfig { version: 8, changed_by: "b".into(), ..services(&["api"]) };
+        apply_message(&state, Message::ConfigUpdate { config: v8 }, Some("b"), None).await;
+        let held = state.dynamic_config.read().await.clone();
+        let kept_aside = unapplied_exists(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            (held.version, names(&held)),
+            (8, vec!["api".to_string()]),
+            "the admin's removal (v8) was undone: this node made its change again as v{} {:?}",
+            held.version,
+            names(&held)
+        );
+        assert!(kept_aside, "the change replaced without a word");
+    }
+
+    /// A change made here that a peer holds, losing a tie to another node's
+    /// config at the same version (made concurrently, so not on it), is made
+    /// again on top. Set aside, it was gone from the cluster's config.
+    #[tokio::test]
+    async fn a_held_change_that_loses_a_tie_is_made_again() {
+        let dir = temp_dir("tie");
+        let path = dir.join("stouter.json").to_str().unwrap().to_string();
+        let v6 = DynamicConfig { version: 6, ..services(&["api"]) };
+        let cfg = Config { node_id: "a".into(), dynamic_config: v6.clone(), ..Config::default() };
+        cfg.save(&path).unwrap();
+        let state = SharedState::new(cfg, path.clone(), CancellationToken::new(), None);
+        let v7 = DynamicConfig { version: 7, changed_by: "a".into(), ..services(&["api", "mine"]) };
+        *state.dynamic_config.write().await = v7.clone();
+        note_own_change(&state, &v6, &v7);
+        note_peer_holds(&state, 7, config_hash(&v7));
+        // Made on v6 by "z", concurrently: wins the tie ("z" > "a").
+        let theirs = DynamicConfig { version: 7, changed_by: "z".into(), ..services(&["api", "theirs"]) };
+        assert!(theirs.supersedes(&v7));
+        merge_sync(&state, Some(theirs), vec![], vec![], &SyncSource { cn: Some("z"), ..Default::default() }).await;
+        let held = state.dynamic_config.read().await.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((held.version, names(&held)), (8, vec!["api".to_string(), "theirs".to_string(), "mine".to_string()]));
+    }
+
 }

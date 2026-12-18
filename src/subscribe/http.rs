@@ -37,6 +37,10 @@ use crate::state::SharedState;
 
 pub(super) type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
+/// A request body as sent upstream: the client's, read with
+/// [`REQUEST_BODY_IDLE_TIMEOUT`] (see [`IdleBody`]).
+type UpstreamBody = BoxBody<Bytes, BoxError>;
+
 /// How long an idle pooled upstream connection is kept.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -50,7 +54,7 @@ pub(super) struct HttpProxy {
     balancer: Arc<Balancer>,
     /// Swapped for a fresh one (with an empty connection pool) when a node
     /// hosting the service leaves; see [`HttpProxy::reset_pool`].
-    client: arc_swap::ArcSwap<Client<TunnelConnector, ProxyBody>>,
+    client: arc_swap::ArcSwap<Client<TunnelConnector, UpstreamBody>>,
     retry_budget: RetryBudget,
 }
 
@@ -179,6 +183,10 @@ impl HttpProxy {
         let mut log = AttemptLog::default();
 
         let outcome = match RequestBody::prepare(body).await {
+            Err(e) if body_stalled(e.as_ref()) => {
+                log.last_err = Some(e.to_string());
+                Outcome::Error(StatusCode::REQUEST_TIMEOUT, "request_body_timeout")
+            }
             Err(e) => {
                 log.last_err = Some(e.to_string());
                 Outcome::Error(StatusCode::BAD_REQUEST, "bad_request_body")
@@ -237,7 +245,12 @@ impl HttpProxy {
                     debug!("{} {} for {}: {reason}: {e}", status.as_u16(), path, self.service_name);
                 }
                 proxy_error = Some(reason);
-                (error_response(status, reason), log.tried.last().cloned())
+                let mut resp = error_response(status, reason);
+                if status == StatusCode::REQUEST_TIMEOUT {
+                    // The rest of the body may never come: don't wait for it.
+                    resp.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+                }
+                (resp, log.tried.last().cloned())
             }
         };
 
@@ -440,6 +453,11 @@ impl HttpProxy {
                     // The request never left, so this retry doesn't spend budget.
                     metrics::counter!("stouter_http_retries_total", "service" => self.service_name.clone(), "reason" => "connect").increment(1);
                 }
+                Err(e) if body_stalled(&e) => {
+                    // The client's (streamed) body stopped coming: not the node's doing.
+                    log.last_err = Some(e.to_string());
+                    break Outcome::Error(StatusCode::REQUEST_TIMEOUT, "request_body_timeout");
+                }
                 Err(e) => {
                     debug!("request to node {node_id} for {} failed: {e:?}", self.service_name);
                     log.last_err = Some(e.to_string());
@@ -575,12 +593,12 @@ async fn answer_within<F: Future>(limit: Duration, setup: &TunnelSetup, sent: F)
 }
 
 /// A pooled HTTP/1.1 client whose connections are tunnels to `service_name`.
-fn build_client(service_name: &str, state: &Arc<SharedState>) -> Client<TunnelConnector, ProxyBody> {
+fn build_client(service_name: &str, state: &Arc<SharedState>) -> Client<TunnelConnector, UpstreamBody> {
     build_client_with(service_name, state, POOL_IDLE_TIMEOUT)
 }
 
 /// [`build_client`], with connections closed after `idle` unused.
-fn build_client_with(service_name: &str, state: &Arc<SharedState>, idle: Duration) -> Client<TunnelConnector, ProxyBody> {
+fn build_client_with(service_name: &str, state: &Arc<SharedState>, idle: Duration) -> Client<TunnelConnector, UpstreamBody> {
     let connector = TunnelConnector {
         service_name: service_name.to_string(),
         state: state.clone(),
@@ -727,19 +745,97 @@ fn select_route(routes: &[Route], method: &Method, path: &str, headers: &HeaderM
 /// the request can be re-sent to another node.
 const MAX_BUFFERED_BODY: u64 = 64 * 1024;
 
+/// Longest a client may go without sending any of a request body it has
+/// begun (buffered or streamed): past it the request is answered 408 (or,
+/// streamed, fails upstream) and the connection closed. Without it, a
+/// client that stopped partway held its connection, its place under
+/// [`MAX_HTTP_CONNECTIONS`] and a drain entry for ever.
+pub(super) const REQUEST_BODY_IDLE_TIMEOUT: Duration = HEADER_READ_TIMEOUT;
+
+/// A client's request body that fails with [`BodyStalled`] when nothing of
+/// it arrives for `idle`.
+struct IdleBody<B = Incoming> {
+    inner: B,
+    idle: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+}
+
+/// A request body stopped coming (see [`IdleBody`]).
+#[derive(Debug)]
+struct BodyStalled;
+
+impl std::fmt::Display for BodyStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the client sent none of the request body for {}s", REQUEST_BODY_IDLE_TIMEOUT.as_secs())
+    }
+}
+
+impl std::error::Error for BodyStalled {}
+
+impl<B> IdleBody<B> {
+    fn new(inner: B, idle: Duration) -> Self {
+        IdleBody { inner, idle, timer: Box::pin(tokio::time::sleep(idle)) }
+    }
+}
+
+impl<B> Body for IdleBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                let next = tokio::time::Instant::now() + this.idle;
+                this.timer.as_mut().reset(next);
+                Poll::Ready(frame.map(|frame| frame.map_err(Into::into)))
+            }
+            Poll::Pending => match this.timer.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Some(Err(BodyStalled.into()))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Whether `e`, or what caused it, is [`BodyStalled`].
+fn body_stalled(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(e);
+    while let Some(err) = source {
+        if err.is::<BodyStalled>() {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
 /// A request body, buffered if it is small enough to be re-sent.
 enum RequestBody {
     /// Fully buffered (possibly empty); can be sent any number of times.
     Replayable(Bytes),
     /// Streamed from the client; can be sent once.
-    Stream(Option<Incoming>),
+    Stream(Option<IdleBody>),
 }
 
 impl RequestBody {
-    async fn prepare(body: Incoming) -> Result<Self, hyper::Error> {
+    async fn prepare(body: Incoming) -> Result<Self, BoxError> {
         if body.is_end_stream() {
             return Ok(Self::Replayable(Bytes::new()));
         }
+        let body = IdleBody::new(body, REQUEST_BODY_IDLE_TIMEOUT);
         if body.size_hint().upper().is_some_and(|n| n <= MAX_BUFFERED_BODY) {
             return Ok(Self::Replayable(body.collect().await?.to_bytes()));
         }
@@ -752,7 +848,7 @@ impl RequestBody {
 
     /// The body to send on the next attempt, or `None` if a streamed body
     /// has already been used.
-    fn for_attempt(&mut self) -> Option<ProxyBody> {
+    fn for_attempt(&mut self) -> Option<UpstreamBody> {
         match self {
             Self::Replayable(bytes) => {
                 Some(Full::new(bytes.clone()).map_err(|never| match never {}).boxed())
@@ -770,7 +866,6 @@ fn is_retryable_status(status: StatusCode) -> bool {
     )
 }
 
-/// Methods that are safe to send twice (RFC 9110 §9.2.2).
 /// Whether `e` says the connection closed (or was reset) before the backend
 /// answered anything: a request on it may be sent again, if idempotent.
 fn closed_before_an_answer(e: &hyper_util::client::legacy::Error) -> bool {
@@ -794,6 +889,7 @@ fn closed_before_an_answer(e: &hyper_util::client::legacy::Error) -> bool {
     false
 }
 
+/// Methods that are safe to send twice (RFC 9110 §9.2.2).
 fn is_idempotent(method: &Method) -> bool {
     matches!(
         *method,
@@ -2056,5 +2152,91 @@ mod tests {
             .find_map(|l| l.strip_prefix("x-stouter-error: "))
             .map(str::to_string);
         (status, error)
+    }
+
+    // -----------------------------------------------------------------------
+    // Eighth review repros (data plane). Each asserts the correct
+    // behaviour, so it fails while the bug is there.
+    // -----------------------------------------------------------------------
+
+    /// A client that sends its request headers, declaring a small body
+    /// (buffered before any node is picked), then stops sending, is answered
+    /// 408 and disconnected within REQUEST_BODY_IDLE_TIMEOUT or so. Nothing
+    /// timed the body (#114's timeout ends at the headers): it held its
+    /// place under MAX_HTTP_CONNECTIONS, its task and a drain entry for
+    /// ever, so 4096 such clients locked everyone else out of the port.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_sending_its_declared_body_is_disconnected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = SharedState::new(
+            crate::config::Config::default(),
+            String::new(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        );
+        let proxy = HttpProxy::new("api".into(), state.clone(), Arc::new(Balancer::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(proxy.clone().serve_connection(tcp));
+            }
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Headers in full, then 2 of the 10 body bytes declared, then nothing.
+        client.write_all(b"POST / HTTP/1.1\r\nhost: api\r\ncontent-length: 10\r\n\r\nab").await.unwrap();
+        // Checked every 5 s (paused clock): the answer, then the close.
+        let started = tokio::time::Instant::now();
+        let (mut response, mut buf, mut closed_after) = (Vec::new(), [0u8; 512], None);
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            while let Ok(read) = tokio::time::timeout(Duration::from_millis(50), client.read(&mut buf)).await {
+                match read {
+                    Ok(n) if n > 0 => response.extend_from_slice(&buf[..n]),
+                    _ => {
+                        closed_after = Some(started.elapsed());
+                        break;
+                    }
+                }
+            }
+            if closed_after.is_some() {
+                break;
+            }
+        }
+        let took = started.elapsed();
+        assert!(
+            closed_after.is_some_and(|d| d <= REQUEST_BODY_IDLE_TIMEOUT + Duration::from_secs(10)),
+            "a client that stopped sending its request body is still connected after {took:?}, {} connection(s) in flight",
+            state.in_flight.current()
+        );
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 408") && response.contains("request_body_timeout"), "{response}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(state.in_flight.current(), 0, "the connection is still in flight");
+    }
+
+    /// A streamed request body (chunked, or over 64 KiB) that stops coming
+    /// fails after REQUEST_BODY_IDLE_TIMEOUT of silence, however long it
+    /// has been flowing: it was sent on to the node with no limit at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_body_that_stops_coming_fails_only_when_idle() {
+        use http_body_util::StreamBody;
+        let (tx, rx) = futures::channel::mpsc::unbounded::<Result<hyper::body::Frame<Bytes>, std::convert::Infallible>>();
+        let body = IdleBody::new(StreamBody::new(rx), REQUEST_BODY_IDLE_TIMEOUT);
+        // A frame every 20 s for 100 s: slow, but never idle long enough.
+        tokio::spawn(async move {
+            for _ in 0..5 {
+                tx.unbounded_send(Ok(hyper::body::Frame::data(Bytes::from_static(b"x")))).unwrap();
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            // Then nothing, the sender kept open.
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            drop(tx);
+        });
+        let started = tokio::time::Instant::now();
+        let err = body.collect().await.expect_err("a body that stopped coming");
+        let took = started.elapsed();
+        assert!(body_stalled(err.as_ref()), "{err}");
+        assert!(took >= Duration::from_secs(80 + 30) && took < Duration::from_secs(80 + 31), "failed after {took:?}");
     }
 }

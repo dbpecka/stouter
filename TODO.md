@@ -865,7 +865,7 @@ here. Numbered on.
 
 ## Medium
 
-- [ ] **124. One member's answer makes renewal ask it first for ever:** `ask_for_cert`
+- [x] **124. One member's answer makes renewal ask it first for ever:** `ask_for_cert`
   stores the answering peer as `last_issuer` before `renew()` checks the
   certificate it sent, and the first answer ends an attempt. A member that
   answers once (the CA node rate-limiting, or down a moment) with its own
@@ -875,19 +875,19 @@ here. Numbered on.
   Fix: check the answer (our CN, the cluster CA, the CSR's key) in
   `ask_for_cert`, set `last_issuer` only then, and ask the next peer on a
   bad one.
-- [ ] **125. A non-hex answer ends the renewal attempt:** `unhex(&cert)?` returns
+- [x] **125. A non-hex answer ends the renewal attempt:** `unhex(&cert)?` returns
   before the remaining peers (the CA node among them) are asked: about half
   the attempts fail while one member answers junk. Test:
   `renew::tests::review8_a_non_hex_answer_ends_the_attempt_before_the_ca_node_is_asked`.
   Fix: as #124, skip the peer.
-- [ ] **126. A client that stops sending its request body is never disconnected:**
+- [x] **126. A client that stops sending its request body is never disconnected:**
   `RequestBody::prepare` collects a declared body (up to 64 KiB) with no
   deadline, after #114's header timeout has stopped; the connection keeps
   its `ConnectionCap` place and drain entry (still connected after 606 s).
   4096 such clients lock a port. Test:
   `subscribe::http::tests::review8_a_client_that_stops_sending_its_declared_body_is_disconnected`.
   Fix: a deadline (or idle timeout) on reading the body, answering 408.
-- [ ] **127. A change removed on purpose through another node comes back:** a change
+- [x] **127. A change removed on purpose through another node comes back:** a change
   made here counts as held only once a peer's sync digest says so (every
   10 s); an admin removing it through another node before then makes a v8
   this node takes as "made without" it, and makes it again as v9: the
@@ -897,7 +897,7 @@ here. Numbered on.
   Fix: tell a config made on the change from one made without it (it
   carries what it was built on, or the change's pieces it touches), and
   set aside rather than remake when unsure.
-- [ ] **128. The daemon starts though it can't write its config, `.state` or `.history`:**
+- [x] **128. The daemon starts though it can't write its config, `.state` or `.history`:**
   `check_state_dir` (#113) only checks a new file can be created; existing
   root-owned files (an upgrade from the root image, following its error
   message's own advice) leave the daemon unable to save changes, history or
@@ -908,14 +908,14 @@ here. Numbered on.
 
 ## Low
 
-- [ ] **132. The image can't start with `--cap-drop ALL`** (#123): the binary's
+- [x] **132. The image can't start with `--cap-drop ALL`** (#123): the binary's
   `cap_net_bind_service=+ep` (effective bit) makes the kernel refuse to run
   it when that capability can't be had, even binding no low port
   (`exec ...: operation not permitted`): compose `cap_drop: [ALL]` or a k8s
   securityContext dropping ALL never starts. Script:
   `r8-ops/review8/cap-drop.sh <image>`. Fix: `+p` only, raised to effective
   at startup when a port below 1024 is bound; or document `--cap-add`.
-- [ ] **129. A held change that loses a same-version tie is dropped from the cluster:**
+- [x] **129. A held change that loses a same-version tie is dropped from the cluster:**
   `carry_own_change` sets a held change aside whenever the incoming config
   lacks it, a tie's winner included, which can't have been made on it.
   Test: `gossip::offline_edit_on_a_lagging_peer::review8_a_held_change_that_loses_a_tie_is_made_again`.
@@ -930,3 +930,15 @@ here. Numbered on.
   (#123): `own()` always runs `chown -R`. Script:
   `r8-ops/review8/create-nonroot.sh`. Fix: chown only what isn't the
   image user's already; fail only if that's needed and refused.
+
+Fixed: #124 and #125 (`ask_for_cert` takes only a certificate for this
+node from the cluster CA on its key, passing over anything else, and
+remembers the issuer only then); #126 (`IdleBody`: 30 s without any of a
+begun body, buffered or streamed, answers 408 and closes); #127 (a change
+counts as seen once this node has sent it to anyone: a `ConfigUpdate`,
+sync, status or history answer; `note_shared`); #129 with it (a tie's
+winner wasn't made on the change: made again); #128 (`check_state_dir`
+opens the config, `.state` and `.history` to write, naming the one it
+can't); #132 (`setcap +p`, raised to effective at start by
+`io::raise_bind_capability`; `docker-stop.sh` checks port 80 as uid 10001
+and a start with `--cap-drop ALL`).

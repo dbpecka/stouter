@@ -481,6 +481,7 @@ async fn main() -> Result<()> {
             // can't receive it.
             cfg.validate_local().map_err(|e| anyhow::anyhow!("{}: {e:#}", cli.config))?;
             state::check_state_dir(&cli.config)?;
+            io::raise_bind_capability();
             for unknown in cfg.unknown_settings().into_iter().chain(Config::unknown_nested_settings_in(&cli.config)) {
                 tracing::warn!("{}: {unknown}", cli.config);
             }

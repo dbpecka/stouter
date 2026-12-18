@@ -240,6 +240,51 @@ impl Activity {
     }
 }
 
+/// Make `cap_net_bind_service` effective if this process holds it (as the
+/// Docker image's binary does: permitted, not effective), so the daemon can
+/// bind ports below 1024 though it doesn't run as root. Permitted only: a
+/// file capability marked effective made the kernel refuse to run the
+/// binary at all where the capability can't be had (`docker run --cap-drop
+/// ALL`, a Kubernetes securityContext dropping ALL), even to bind no low
+/// port. Does nothing where the process doesn't hold it, or off Linux.
+#[cfg(target_os = "linux")]
+pub fn raise_bind_capability() {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const VERSION_3: u32 = 0x2008_0522;
+    const CAP_NET_BIND_SERVICE: u32 = 1 << 10;
+    let mut header = Header { version: VERSION_3, pid: 0 };
+    let mut data = [Data::default(); 2];
+    // SAFETY: capget/capset with a version 3 header and two data structs,
+    // as the kernel expects; both stay alive across the calls.
+    unsafe {
+        if libc::syscall(libc::SYS_capget, &mut header as *mut Header, data.as_mut_ptr()) != 0 {
+            return;
+        }
+        if data[0].permitted & CAP_NET_BIND_SERVICE == 0 || data[0].effective & CAP_NET_BIND_SERVICE != 0 {
+            return;
+        }
+        data[0].effective |= CAP_NET_BIND_SERVICE;
+        if libc::syscall(libc::SYS_capset, &mut header as *mut Header, data.as_ptr()) != 0 {
+            tracing::debug!("couldn't make cap_net_bind_service effective: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// See the Linux one: nothing to do elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub fn raise_bind_capability() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

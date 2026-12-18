@@ -106,10 +106,12 @@ certificate) is taken, and an edit not in the newer config is kept aside
 (it needs an admin to sign it again); a hand edit isn't taken at all.
 A change taken while the node had caught up only with a peer that was
 itself behind is kept aside too if a newer config from the cluster lacks
-it once that peer held it (the newer config may have taken it out on
-purpose, so it isn't made again). All this needs the files the daemon
-keeps beside its config file, so it doesn't start unless it can create
-files in that directory.
+it once another node has seen it (the newer config may have taken it out
+on purpose, so it isn't made again); a config at the same version that
+won the tie wasn't made on it, and it is made again on top. All this
+needs the files the daemon keeps beside its config file, so it doesn't
+start unless it can create files in that directory and write its config,
+`.state` and `.history` there.
 
 CLI commands that change the local file (`init`, `service add` without
 `--remote`, and so on) refuse a file they can't parse instead of starting
@@ -360,7 +362,8 @@ good within weeks even if nobody revokes it.
   in memory as always (a new one is issued at each start too).
 - Any other node makes a new key and asks its peers (the one that renewed
   it last first) until a node holding the CA's key gives it a
-  certificate on it, over a connection made with its current certificate:
+  certificate on it (an answer that isn't one, for this node, from the
+  cluster's CA, is passed over), over a connection made with its current certificate:
   the new one is for whoever that certificate names, so a node can only
   renew its own, and a revoked certificate can't connect to ask. The new
   `node.crt` and `node.key` are written to its `tlsDir` for the next start
@@ -509,7 +512,9 @@ default stop timeout is 10s; pass `-t 30` to `docker stop` (or
 `--stop-timeout 30` to `docker run`) to give long transfers the full window.
 
 The image runs stouter as its own user (uid and gid 10001), not root; it
-may still bind ports below 1024 (the binary has `cap_net_bind_service`).
+may still bind ports below 1024 (the binary may take
+`cap_net_bind_service`). With every capability dropped (`--cap-drop ALL`)
+it still runs, binding no port below 1024.
 That user must own the config directory and `tlsDir`, as it writes there:
 `deploy.sh` and `docker-create.sh` give them to the user the image says it
 runs as (`docker run --user` another one, and that one must). The image is
@@ -858,7 +863,8 @@ to make subscribers proxy it as HTTP/1.1 instead of a byte stream:
 - **WebSocket and other upgrades** are passed through.
 - **Client connections:** a client has 30 s to send a request's headers,
   the first or the next on a kept-alive connection (so an idle one is closed
-  after 30 s); each HTTP port (a service's own, or `httpListen`) holds at
+  after 30 s), and may go at most 30 s without sending any of a body it has
+  begun (`408 request_body_timeout`, and the connection closed); each HTTP port (a service's own, or `httpListen`) holds at
   most 4096 connections, closing new ones past that.
 - **Tracing:** W3C `traceparent` is propagated (with a new span id per hop),
   or started when absent. With a `tracing` section in the daemon's config,

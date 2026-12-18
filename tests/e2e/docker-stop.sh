@@ -9,7 +9,11 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 source "$DIR/common.sh"
 IMAGE=${IMAGE:-stouter:latest}
 NAME=stouter-e2e-$$
-extra_cleanup() { docker rm -f "$NAME-a" "$NAME-b" > /dev/null 2>&1 || true; }
+extra_cleanup() {
+  docker rm -f "$NAME-a" "$NAME-b" "$NAME-low" "$NAME-nocaps" > /dev/null 2>&1 || true
+  # What the image's own user wrote (below), removed as that user.
+  [[ -d "$WORK/caps" ]] && docker run --rm -v "$WORK/caps:$WORK/caps" --entrypoint sh "$IMAGE" -c "rm -rf '$WORK/caps'/*-tls" > /dev/null 2>&1 || true
+}
 
 conf() { # conf NAME PORT KNOWN
   cat > "$WORK/$1.json" <<JSON
@@ -50,6 +54,25 @@ check "A hears that B left" wait_for 10 logs_have a "node left: B"
 stop a
 check "A exits 0 on docker stop too" test "$STOP_CODE" = 0
 check "A stops within 10s" test "$STOP_SECS" -lt 10
+
+# The image's own user binds a port below 1024 (the binary may take
+# cap_net_bind_service), and with every capability dropped it still runs,
+# binding none (a file capability marked effective made the kernel refuse
+# to run it at all).
+CAPS="$WORK/caps"; mkdir -p "$CAPS"; chmod 777 "$CAPS"
+caps_node() { # caps_node NAME PORT [docker run flags]: as the image's user, alone, on loopback
+  local name=$1 port=$2; shift 2
+  printf '{"mode": "node", "bind": "127.0.0.1:%s", "nodeId": "%s", "knownNodes": [], "tlsDir": "%s/%s-tls", "apiPort": %s, "dynamicConfig": {"version": 1, "serviceGroups": []}}\n' \
+    "$port" "$name" "$CAPS" "$name" $((27390 + port % 10)) > "$CAPS/$name.json"
+  chmod 666 "$CAPS/$name.json"
+  docker run -d --name "$NAME-$name" --network none "$@" -e RUST_LOG=info -v "$CAPS:$CAPS" "$IMAGE" --config "$CAPS/$name.json" > /dev/null
+}
+listening() { logs "$1" | grep -q "listening on 127.0.0.1:$2"; }
+check "the image runs as its own user" test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = 10001
+caps_node low 80
+check "  which binds port 80" wait_for 15 listening low 80
+caps_node nocaps 27399 --cap-drop ALL
+check "with every capability dropped, it still runs (binding no low port)" wait_for 15 listening nocaps 27399
 if [[ $FAILED -ne 0 ]]; then
   echo "--- A"; logs a | tail -20
   echo "--- B"; logs b | tail -20

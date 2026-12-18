@@ -179,7 +179,7 @@ pub async fn renew(state: &Arc<SharedState>) -> Result<i64> {
         }
         None => {
             let (csr, key) = crate::pki::new_csr(&id)?;
-            (ask_for_cert(state, &csr).await?, key, true)
+            (ask_for_cert(state, &csr, &key).await?, key, true)
         }
     };
     if crate::tls::cert_cn(&cert).as_deref() != Some(id.as_str()) {
@@ -199,8 +199,13 @@ pub async fn renew(state: &Arc<SharedState>) -> Result<i64> {
 }
 
 /// Ask nodes holding the CA's key (any of the peers we know, live ones
-/// first, in random order; most hold none) for a certificate on `csr`.
-async fn ask_for_cert(state: &Arc<SharedState>, csr: &[u8]) -> Result<CertificateDer<'static>> {
+/// first, in random order; most hold none) for a certificate on `csr`
+/// (made with `key`). An answer is taken only if it is this node's
+/// certificate from the cluster CA on `key`: anything else (a member's own
+/// certificate, junk) is noted and the next peer asked. Taken unchecked, a
+/// member answering once ended every attempt after (it was asked first from
+/// then on), and the node never reached the CA node again.
+async fn ask_for_cert(state: &Arc<SharedState>, csr: &[u8], key: &PrivateKeyDer<'_>) -> Result<CertificateDer<'static>> {
     let now = Instant::now();
     let mut peers: Vec<(bool, String, Option<String>)> = state
         .known_nodes
@@ -228,11 +233,16 @@ async fn ask_for_cert(state: &Arc<SharedState>, csr: &[u8]) -> Result<Certificat
             crate::gossip::recv_message(&mut stream).await
         };
         match tokio::time::timeout(Duration::from_secs(15), answer).await {
-            Ok(Ok(Message::CertResponse { cert: Some(cert), .. })) => {
-                let cert = unhex(&cert).map(CertificateDer::from).ok_or_else(|| anyhow!("{addr} sent a certificate that isn't hex"))?;
-                *state.last_issuer.lock().unwrap() = Some(addr);
-                return Ok(cert);
-            }
+            Ok(Ok(Message::CertResponse { cert: Some(cert), .. })) => match usable_answer(state, &cert, key) {
+                Ok(cert) => {
+                    *state.last_issuer.lock().unwrap() = Some(addr);
+                    return Ok(cert);
+                }
+                Err(e) => {
+                    warn!("{addr} answered this node's certificate request with {e:#}; asking another");
+                    errors.push(format!("{addr}: {e:#}"));
+                }
+            },
             Ok(Ok(Message::CertResponse { error, .. })) => {
                 errors.push(format!("{addr}: {}", error.unwrap_or_else(|| "no certificate".into())));
             }
@@ -245,6 +255,21 @@ async fn ask_for_cert(state: &Arc<SharedState>, csr: &[u8]) -> Result<Certificat
         bail!("no peer known to ask");
     }
     bail!("no node holding the CA's key renewed it: {}", errors.join("; "))
+}
+
+/// The certificate `cert` (hex) a peer sent, if this node can use it: for
+/// its own id, from the cluster CA, not revoked, on `key`.
+fn usable_answer(state: &SharedState, cert: &str, key: &PrivateKeyDer<'_>) -> Result<CertificateDer<'static>> {
+    let cert = unhex(cert).map(CertificateDer::from).ok_or_else(|| anyhow!("a certificate that isn't hex"))?;
+    let id = &state.config.node_id;
+    let cn = crate::tls::cert_cn(&cert);
+    if cn.as_deref() != Some(id.as_str()) {
+        bail!("a certificate for '{}', not '{id}'", cn.unwrap_or_default());
+    }
+    if let Some(tls) = state.tls.as_deref() {
+        tls.check_identity(&cert, key).context("a certificate this node can't use")?;
+    }
+    Ok(cert)
 }
 
 /// Use `cert` and `key` from now on: for new connections, and for signing
@@ -466,10 +491,10 @@ mod tests {
         }
         let cfg = Config { node_id: "n1".into(), known_nodes: addrs, tls_dir: Some(n1_dir.to_str().unwrap().into()), ..Config::default() };
         let n1 = tls_state_with(&n1_dir, cfg, String::new());
-        let (csr, _) = crate::pki::new_csr("n1").unwrap();
+        let (csr, key) = crate::pki::new_csr("n1").unwrap();
         let mut never_asked = 0;
         for _ in 0..20 {
-            match ask_for_cert(&n1, &csr).await {
+            match ask_for_cert(&n1, &csr, &key).await {
                 Ok(_) => {}
                 // The CA node was asked, but had just renewed n1 (10 s limit).
                 Err(e) if format!("{e:#}").contains("renewed a moment ago") => {}
@@ -478,6 +503,112 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(never_asked, 0, "in {never_asked} of 20 renewal attempts the CA node was never asked");
+    }
+
+    /// One member answering every `CertRequest` with a certificate that
+    /// isn't this node's (its own, valid and from the cluster CA) doesn't
+    /// keep it from renewing: its answer is refused and the CA node asked
+    /// in the same attempt. It was remembered as `last_issuer` before the
+    /// answer was checked, so asked first on every later attempt, its answer
+    /// ending each: the CA node was never asked again (0 of 10 renewed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_answering_with_another_certificate_doesnt_block_renewal() {
+        let dir = std::env::temp_dir().join(format!("stouter_renew_junk_{}_{}", std::process::id(), rand::random::<u64>()));
+        let (ca_dir, n1_dir) = (dir.join("ca"), dir.join("n1"));
+        let ca = tls_state_with(&ca_dir, Config { node_id: "ca".into(), ..Config::default() }, String::new());
+        let _ = ca.issuer.set(crate::pki::Issuer::load(ca_dir.to_str().unwrap(), time::Duration::hours(1)).unwrap().unwrap());
+        crate::pki::issue_cert_to_dir_with(ca_dir.to_str().unwrap(), "n1", n1_dir.to_str().unwrap(), time::Duration::hours(1)).unwrap();
+        let evil = tls_state(&ca_dir, "evil"); // a member, same CA, no CA key
+        let mut addrs = Vec::new();
+        for (server, honest) in [(ca.clone(), true), (evil.clone(), false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap().to_string());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, peer)) = listener.accept().await else { return };
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut mesh) = server.tls_accept(tcp).await else { return };
+                        if honest {
+                            crate::gossip::dispatch_connection(mesh, peer.to_string(), server).await;
+                        } else {
+                            let _ = crate::gossip::recv_message(&mut mesh).await;
+                            let own = hex(server.tls.as_ref().unwrap().own_cert().as_ref());
+                            let _ = crate::gossip::send_message(&mut mesh, &Message::CertResponse { cert: Some(own), error: None }).await;
+                        }
+                    });
+                }
+            });
+        }
+        let cfg = Config { node_id: "n1".into(), known_nodes: addrs, tls_dir: Some(n1_dir.to_str().unwrap().into()), ..Config::default() };
+        let n1 = tls_state_with(&n1_dir, cfg, String::new());
+        let (ca_addr, member_addr) = (n1.bootstrap_peers[0].clone(), n1.bootstrap_peers[1].clone());
+        // The CA node refusing (its 10 s limit), the member answers: its
+        // answer is refused too, and it isn't remembered as the issuer.
+        renew(&n1).await.expect("renewed by the CA node");
+        let refused = renew(&n1).await.expect_err("the CA node renewed it a moment ago");
+        assert!(format!("{refused:#}").contains("not 'n1'"), "{refused:#}");
+        assert_eq!(n1.last_issuer.lock().unwrap().as_deref(), Some(ca_addr.as_str()), "the member was taken for the issuer");
+        // Even asked first (say it was the last issuer, then turned), the
+        // member's answer doesn't end the attempt: the CA node renews n1.
+        let mut renewed = 0;
+        for _ in 0..10 {
+            ca.renewals.lock().unwrap().clear();
+            *n1.last_issuer.lock().unwrap() = Some(member_addr.clone());
+            if renew(&n1).await.is_ok() {
+                renewed += 1;
+            }
+        }
+        let issuer = n1.last_issuer.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(renewed, 10, "{renewed} of 10 renewals succeeded with the CA node reachable");
+        assert_eq!(issuer.as_deref(), Some(ca_addr.as_str()));
+    }
+
+    /// A peer answering a `CertRequest` with a "certificate" that isn't hex
+    /// doesn't end the attempt: the peers after it, the CA node among them,
+    /// are asked. It ended it (`?`), about half the attempts failing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_non_hex_answer_doesnt_end_the_renewal_attempt() {
+        let dir = std::env::temp_dir().join(format!("stouter_renew_nonhex_{}_{}", std::process::id(), rand::random::<u64>()));
+        let (ca_dir, n1_dir) = (dir.join("ca"), dir.join("n1"));
+        let ca = tls_state_with(&ca_dir, Config { node_id: "ca".into(), ..Config::default() }, String::new());
+        let _ = ca.issuer.set(crate::pki::Issuer::load(ca_dir.to_str().unwrap(), time::Duration::hours(1)).unwrap().unwrap());
+        crate::pki::issue_cert_to_dir_with(ca_dir.to_str().unwrap(), "n1", n1_dir.to_str().unwrap(), time::Duration::hours(1)).unwrap();
+        let evil = tls_state(&ca_dir, "evil");
+        let mut addrs = Vec::new();
+        for (server, honest) in [(ca.clone(), true), (evil.clone(), false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap().to_string());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, peer)) = listener.accept().await else { return };
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut mesh) = server.tls_accept(tcp).await else { return };
+                        if honest {
+                            crate::gossip::dispatch_connection(mesh, peer.to_string(), server).await;
+                        } else {
+                            let _ = crate::gossip::recv_message(&mut mesh).await;
+                            let _ = crate::gossip::send_message(&mut mesh, &Message::CertResponse { cert: Some("zz".into()), error: None }).await;
+                        }
+                    });
+                }
+            });
+        }
+        let cfg = Config { node_id: "n1".into(), known_nodes: addrs, tls_dir: Some(n1_dir.to_str().unwrap().into()), ..Config::default() };
+        let n1 = tls_state_with(&n1_dir, cfg, String::new());
+        let (csr, key) = crate::pki::new_csr("n1").unwrap();
+        let mut failed = 0;
+        for _ in 0..20 {
+            ca.renewals.lock().unwrap().clear();
+            *n1.last_issuer.lock().unwrap() = None; // a first renewal: peers in random order
+            if ask_for_cert(&n1, &csr, &key).await.is_err() {
+                failed += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(failed, 0, "{failed} of 20 attempts ended at the peer's non-hex answer, the CA node never asked");
     }
 
     /// README: a key leaked, so the node's certificate is revoked; issue it
