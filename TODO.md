@@ -946,3 +946,80 @@ and a start with `--cap-drop ALL`).
 carries its protocol). #131: `docker-create.sh` chowns only if something
 there isn't the image user's (by uid) already; `deploy-scripts.sh` checks
 it, run by a user whose chown is refused.
+
+# Ninth review: the leads left after the eighth, at d373efe
+
+Fifteen leads, each checked; ten confirmed with a failing test or script
+(kept in `~/work/r9-proxy`, `r9-security`, `r9-ops`; `review9_*`, run
+again here). Not issues: a relayed tunnel and revocation (the relay's TLS
+and the node's policy check refuse a revoked caller), `heard_at` stepping
+back (every reader saturates), `last_pass` and signer expiry (a skipped
+pass adopts nothing), a tlsDir shared with a root-image cluster (the
+deploy scripts chown it; a shared tlsDir is one cluster), maxConnections'
+503 (documented, and right). Kept answers over 64 KiB losing their body is
+#118's design.
+
+## Medium
+
+- [ ] **133. Upgraded connections escape the 4096-connection cap:** the place
+  under `ConnectionCap` is held while hyper serves the connection, which
+  ends at the 101; the upgraded tunnel lives on uncounted. Connection 4097
+  was admitted with 4096 upgraded ones open. Tests:
+  `review9_an_upgraded_connection_keeps_its_place_under_the_connection_cap`,
+  `review9_run_proxy_admits_past_the_cap_with_upgraded_connections_open`.
+  Fix: carry the place into the upgrade task (request extensions).
+- [ ] **134. Mux stream churn resets the whole session:** a stream half-closed by
+  the subscriber then dropped sends no RST (yamux 0.13, `SendClosed`), so
+  a node whose service ignores half-close keeps it up to 300 s while the
+  subscriber's pool counts only leases; at 512 streams the node's yamux
+  ends the session, resetting every live tunnel on it (#94 by another
+  way). Test: `review9_churned_mux_streams_dont_reset_the_session`. Fix:
+  raise the node side's `max_num_streams` well above the pool's limit (the
+  per-peer tunnel budget bounds it already).
+- [ ] **135. The README's Docker example can't start:** no `chown` for the image's
+  uid 10001 (the daemon refuses: "can't create files in
+  /srv/stouter/config"), and the README's example `tlsDir`
+  (`/etc/stouter/tls`) isn't mounted or writable. Script:
+  `r9-ops/review9/readme-docker.sh <image>`. Fix: chown in the example, a
+  tlsDir in the config directory, or point to `docker-create.sh`.
+- [ ] **136. `docker-create.sh` runs `stouter:latest`, which deploy.sh no longer
+  builds:** an old root image on a host deployed to before #117, or a pull
+  from Docker Hub on a new one. Script: `r9-ops/review9/deploy-fakes.sh`.
+  Fix: default to `stouter:current`; refuse an image that isn't there.
+- [ ] **137. A rollback (`deploy.sh -r`) leaves the host CLI newer than the daemon:**
+  the CLI is installed only on a build, though the README gives `-r` as
+  the rollback and says the host CLI matches the daemon. Also one CLI for
+  every cluster on a host. Script: `r9-ops/review9/deploy-fakes.sh`. Fix:
+  install from the image on `-r` too.
+
+## Low
+
+- [ ] **138. A slow error body holds up the retry:** `keep_as_fallback` waits up to
+  1 s for a failed answer's body before the next node is tried (1.04 s in
+  the test; `requestTimeoutMs` doesn't bound it). Test:
+  `review9_a_slow_error_body_doesnt_hold_up_the_retry`.
+- [ ] **139. A kept answer to HEAD says `content-length: 0`:** rewritten to the
+  buffered body's length (RFC 9110 8.6: wrong). Test:
+  `review9_a_kept_head_answer_keeps_its_content_length`.
+- [ ] **140. `attempts` (access log, span) is one short after a resend:**
+  `log.tried.pop()` lets the node be picked again but uncounts it. Test:
+  `review9_the_access_log_counts_a_resent_attempt`.
+- [ ] **141. HTTP requests refused at `maxConnections` aren't counted:** the README
+  says `stouter_tunnel_errors_total{reason="circuit_open"}`; only the TCP
+  proxy counts them. Test:
+  `review9_an_http_request_refused_at_max_connections_is_counted_as_circuit_open`.
+- [ ] **142. A node whose certificate expired stays live over a kept gossip
+  connection:** expiry is checked only at the handshake, and each sync
+  reuses the kept connection and refreshes liveness, so the node stays
+  routable indefinitely (revocation does close it). Test:
+  `gossip::review9::review9_a_kept_gossip_connection_keeps_a_node_with_an_expired_certificate_live`.
+  Fix: fail I/O past the peer certificate's expiry, as for revocation.
+- [ ] **143. `service add --remote` can undo a concurrent change to the same
+  instance:** it sends the whole instance with no base, replacing it. Tests:
+  `review9::review9_service_add_remote_undoes_a_concurrent_change_to_the_same_instance`,
+  `review9::review9_service_add_op_has_no_base_and_overwrites_a_concurrent_change`.
+  Fix: send only the flags given, applied to the current instance.
+- [ ] **144. deploy.sh never prunes old `<cluster>:<version>` images:** about 37 MB
+  each (the binary twice: `setcap` copies it into its own layer), plus
+  dangling builder images. Script: `r9-ops/review9/deploy-fakes.sh`. Fix:
+  keep the last few per cluster, never `:current`.
