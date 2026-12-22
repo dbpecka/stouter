@@ -109,7 +109,8 @@ check "docker-create: ... and on a mount" on_a_mount "$W/srv/disk/tls"
 setup tls
 rm -f "$W/images"
 echo pw | "$REPO/deploy.sh" -n alpha user@host >/dev/null 2>&1
-check "a build tags the cluster's image" grep -qE '^build -t stouter-alpha:[0-9a-f]+ -t stouter-alpha:current \.$' "$LOG"
+check "a build tags the cluster's image" grep -qE '^build .*-t stouter-alpha:[0-9a-f]+(-dirty\.[0-9a-f]+)? -t stouter-alpha:current \.$' "$LOG"
+check "  and gives the binary the same version" grep -qE '^build --build-arg STOUTER_BUILD=([^ ]+) -t stouter-alpha:\1 ' "$LOG"
 check "the cluster's container runs its image" grep -qE '^run -d --name stouter-alpha .* stouter-alpha:current --config' "$LOG"
 check "nothing builds or runs stouter:latest" bash -c "! grep -q 'stouter:latest' '$LOG'"
 # beta, restarted without a build, runs its own image, not alpha's.

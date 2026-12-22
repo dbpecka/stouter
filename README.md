@@ -133,6 +133,10 @@ config file only if it is unset.
 # Start the daemon
 stouter --config /etc/stouter/stouter.json
 
+# Which version this binary is (also --version): the release and the build,
+# e.g. `stouter 0.1.0 (e2977b0)`; "dev" if built without STOUTER_BUILD
+stouter version
+
 # Validate config syntax
 stouter check --config /etc/stouter/stouter.json
 
@@ -530,7 +534,8 @@ from the config file's directory; `..` and symlinks are followed, so
 `config/../tls`, or a `config/tls` symlink to another disk, is mounted
 too). `deploy.sh` builds each cluster an image of its own,
 `stouter-<cluster>:current` (`stouter:current` for the default cluster),
-also kept as `stouter-<cluster>:<commit>`, so building for one cluster
+also kept as `stouter-<cluster>:<commit>` (`<commit>-dirty.<hash>` with
+uncommitted changes; `stouter version` shows the same), so building for one cluster
 doesn't change what another on the same host runs when its container is
 next made; to go back to an earlier build, `docker tag` it `:current` and
 deploy with `-r`. (On a host deployed to before, `-r` takes `stouter:latest`

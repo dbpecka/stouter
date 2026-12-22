@@ -49,12 +49,19 @@ answers() {
 }
 # Each cluster runs an image of its own (not one every cluster shares).
 runs_own_image() { [[ "$(on_host "docker inspect -f '{{.Config.Image}}' $CONTAINER")" == "stouter-$CLUSTER:current" ]]; }
+# The binary says which build it is: the version its image is tagged with.
+knows_its_build() {
+  local build
+  build=$(on_host "docker exec $CONTAINER stouter version" | sed -n 's/^stouter [^ ]* (\(.*\))$/\1/p')
+  [[ -n "$build" && "$(on_host "docker image inspect -f '{{.Id}}' stouter-$CLUSTER:$build")" == "$(on_host "docker inspect -f '{{.Image}}' $CONTAINER")" ]]
+}
 runs_unprivileged() { [[ "$(on_host "docker exec $CONTAINER id -u")" == 10001 ]]; }
 ca_hash() { on_host "cat $TLS/ca.crt" | sha256sum | cut -d' ' -f1; }
 
 if deploy; then pass "deploy.sh deploys"; else fail "deploy.sh deploys"; cat "$WORK/deploy.log"; finish; fi
 check "the container runs" running
 check "the container runs the cluster's own image" runs_own_image
+[[ -n "${RESTART_ONLY:-}" ]] || check "its binary shows the version its image is tagged with" knows_its_build
 check "the daemon runs as its own user, not root" runs_unprivileged
 check "the daemon answers" wait_for 30 answers
 check "the config is in place" on_host "test -f $REMOTE/config/stouter.json"

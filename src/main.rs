@@ -34,8 +34,16 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(27);
 /// Of [`SHUTDOWN_BUDGET`], the part kept for exporting the last spans.
 const FLUSH_BUDGET: Duration = Duration::from_secs(2);
 
+/// What `stouter version` and `--version` show: the release (Cargo.toml's)
+/// and the build, which deploy.sh sets to the git commit it builds (also the
+/// image's tag). "dev" for a build that wasn't told, a plain `cargo build`.
+static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let build = option_env!("STOUTER_BUILD").filter(|b| !b.is_empty()).unwrap_or("dev");
+    format!("{} ({build})", env!("CARGO_PKG_VERSION"))
+});
+
 #[derive(Parser)]
-#[command(name = "stouter", about = "Light-weight service discovery and tunneling")]
+#[command(name = "stouter", version = VERSION.as_str(), about = "Light-weight service discovery and tunneling")]
 struct Cli {
     #[arg(short, long, global = true, default_value = "stouter.json")]
     config: String,
@@ -59,6 +67,8 @@ static FILE_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Show the version of this binary (not of a running daemon)
+    Version,
     /// Add this host to the cluster
     Init,
     /// Show the status of a running daemon (defaults to this host)
@@ -595,6 +605,11 @@ async fn main() -> Result<()> {
                 }
             }
         }
+
+        // -----------------------------------------------------------------
+        // version
+        // -----------------------------------------------------------------
+        Some(Commands::Version) => println!("stouter {}", *VERSION),
 
         // -----------------------------------------------------------------
         // init

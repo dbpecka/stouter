@@ -10,6 +10,11 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
 
+# The build `stouter version` shows (deploy.sh passes the git commit). Only
+# here, after the dependencies, so a new one doesn't build those again.
+ARG STOUTER_BUILD=dev
+ENV STOUTER_BUILD=$STOUTER_BUILD
+
 COPY src/ src/
 RUN touch src/main.rs && cargo build --release --locked
 

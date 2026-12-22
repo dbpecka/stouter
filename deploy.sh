@@ -160,8 +160,10 @@ if [[ "$RESTART_ONLY" == false ]]; then
     debug "Staging the files git tracks"
     TREE=$(git stash create 2>/dev/null || true)
     git archive --format=tar "${TREE:-HEAD}" | tar -xf - -C "$STAGE"
-    # The commit, or the working tree's own (stash) commit if it differs.
-    VERSION=$(git rev-parse --short "${TREE:-HEAD}")
+    # The commit, and if the working tree differs, its own (stash) commit
+    # too: that one is in no history, but tells such builds apart.
+    VERSION=$(git rev-parse --short HEAD)
+    [[ -z "$TREE" ]] || VERSION="$VERSION-dirty.$(git rev-parse --short "$TREE")"
   else
     # Only what the image is built from (see the Dockerfile): anything
     # else here, a directory of certificates included, stays here.
@@ -199,8 +201,8 @@ fi
 
 if [[ "$RESTART_ONLY" == false ]]; then
   echo "==> Building Docker image $IMAGE:$VERSION on remote"
-  debug "Running: docker build -t $IMAGE:$VERSION -t $IMAGE_TAG in $REMOTE_DIR/build"
-  remote_sudo "cd $RD/build && docker build -t $IMAGE:$VERSION -t $IMAGE_TAG ."
+  debug "Running: docker build --build-arg STOUTER_BUILD=$VERSION -t $IMAGE:$VERSION -t $IMAGE_TAG in $REMOTE_DIR/build"
+  remote_sudo "cd $RD/build && docker build --build-arg STOUTER_BUILD=$VERSION -t $IMAGE:$VERSION -t $IMAGE_TAG ."
   debug "Docker build complete"
 else
   debug "Restart-only mode, skipping build"
