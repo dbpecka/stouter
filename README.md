@@ -287,14 +287,47 @@ An optional `meta` map carries key/value metadata for integrations. Stouter
 keeps it through gossip and config rewrites and serves it from the subscribe
 REST API, but doesn't interpret it. For example, the
 [Traefik plugin](https://github.com/dbpecka/traefik-plugin-stouter) reads
-`traefik.scheme` to pick the backend scheme, such as `h2c` for gRPC:
+`traefik.scheme` to pick the backend scheme, such as `h2c` for gRPC (and
+[Traefik labels](#traefik-labels), to configure the rest):
 
 ```json
 { "name": "wp-grpc", "nodeId": "min1", "nodePort": 9000,
   "domains": ["wp-grpc.pecka.cloud"], "meta": { "traefik.scheme": "h2c" } }
 ```
 
-CLI: `stouter service add ... --meta traefik.scheme=h2c` (repeatable).
+CLI: `stouter service add ... --meta traefik.scheme=h2c` (repeatable), or
+`--meta @file` to read them from a file, one `key=value` (or `key-`) a line.
+Blank lines and those starting with `#` are skipped.
+
+#### Traefik labels
+
+The Traefik plugin also takes Traefik's Docker-style labels from `meta`:
+routers, services and middlewares, for HTTP and TCP. Their values often have
+backquotes, which a shell would run, so a file is the easiest way to give them:
+
+```
+# api.labels
+traefik.http.routers.api.rule=Host(`api.example.com`) && PathPrefix(`/v1`)
+traefik.http.routers.api.middlewares=limit,auth@file
+traefik.http.middlewares.limit.ratelimit.average=50
+```
+
+```sh
+stouter service add --group web --name api --port 3000 --meta @api.labels
+```
+
+- Lines taken out of the file aren't removed from the service: remove a label
+  with `--meta traefik.http.routers.api.middlewares-`.
+- Give every instance of a service the same labels. Each subscriber passes on
+  those of one instance, the first it can reach, so which ones Traefik gets
+  could otherwise change as nodes come and go. `stouter check` warns about
+  instances whose `traefik.*` metadata differ.
+- `meta` is gossiped to every node, so keep secrets such as password hashes
+  out of it.
+
+The [plugin's README](https://github.com/dbpecka/traefik-plugin-stouter#labels)
+has what each label does, what is filled in for those left out, and how to
+limit which ones services may set.
 
 Subscribe nodes can filter which service groups they proxy:
 

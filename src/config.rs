@@ -643,6 +643,45 @@ impl DynamicConfig {
         Some(out)
     }
 
+    /// What is likely a mistake, but no reason to refuse the config, as
+    /// messages (see [`Self::problems`] for what is).
+    pub fn warnings(&self) -> Vec<String> {
+        // The Traefik labels in an instance's metadata.
+        fn traefik(svc: &Service) -> BTreeMap<&str, &str> {
+            svc.meta
+                .iter()
+                .filter(|(key, _)| key.get(..8).is_some_and(|start| start.eq_ignore_ascii_case("traefik.")))
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect()
+        }
+
+        let mut warnings = Vec::new();
+        let mut first: BTreeMap<&str, &Service> = BTreeMap::new();
+        let mut warned = HashSet::new();
+        for svc in self.service_groups.iter().flat_map(|g| &g.services) {
+            let other = *first.entry(svc.name.as_str()).or_insert(svc);
+            let (ours, theirs) = (traefik(svc), traefik(other));
+            if ours == theirs || !warned.insert(svc.name.as_str()) {
+                continue;
+            }
+            let mut keys: Vec<&str> =
+                ours.keys().chain(theirs.keys()).copied().filter(|key| ours.get(key) != theirs.get(key)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            // Subscribers serve the metadata of the first instance they can
+            // reach, so which labels Traefik gets changes as nodes come and go.
+            warnings.push(format!(
+                "instances of '{}' on '{}' and '{}' have different Traefik metadata ({}); subscribers use only one \
+                 instance's, so give every instance the same",
+                svc.name,
+                other.node_id,
+                svc.node_id,
+                keys.join(", ")
+            ));
+        }
+        warnings
+    }
+
     /// Every structural problem with this config, as messages. Empty means
     /// valid. Messages are deterministic, so two configs' lists can be
     /// compared (see [`new_problem`]).
@@ -2056,6 +2095,41 @@ mod tests {
             instance("api", "n2", &["api.example.com"]),
         ]);
         cfg.validate().unwrap();
+    }
+
+    /// Subscribers serve one instance's metadata, so Traefik labels that
+    /// differ between instances are worth a warning, but not refusing.
+    #[test]
+    fn differing_traefik_metadata_is_warned_about() {
+        let with = |node: &str, meta: &[(&str, &str)]| {
+            let mut svc = instance("api", node, &[]);
+            svc.meta = meta.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            svc
+        };
+        let warnings = |services| {
+            let cfg = group_of(services);
+            cfg.validate().unwrap();
+            cfg.dynamic_config.warnings()
+        };
+        let (rule, scheme) = ("traefik.http.routers.api.rule", "traefik.scheme");
+
+        assert!(warnings(vec![with("n1", &[(rule, "x")]), with("n2", &[(rule, "x")])]).is_empty());
+        // Other metadata may well be about the instance.
+        assert!(warnings(vec![with("n1", &[("rack", "1")]), with("n2", &[("rack", "2"), ("é", "x")])]).is_empty());
+
+        // One for the service, however many instances differ.
+        let found = warnings(vec![
+            with("n1", &[(rule, "x"), (scheme, "h2c")]),
+            with("n2", &[(rule, "y"), (scheme, "h2c")]),
+            with("n3", &[]),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("'n1' and 'n2'") && found[0].contains(&format!("({rule})")), "{found:?}");
+
+        // Set on one only, in either order.
+        for services in [vec![with("n1", &[]), with("n2", &[(scheme, "h2c")])], vec![with("n1", &[("Traefik.enable", "true")]), with("n2", &[])]] {
+            assert_eq!(warnings(services).len(), 1);
+        }
     }
 
     fn on_port(mut svc: Service, port: u16) -> Service {

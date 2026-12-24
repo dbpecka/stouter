@@ -332,9 +332,11 @@ enum ServiceAction {
         labels: Vec<(String, Option<String>)>,
         /// Metadata for integrations as `key=value`, e.g.
         /// `--meta traefik.scheme=h2c` for the Traefik plugin; `key-`
-        /// removes one. Repeatable; kept as for `--label`.
-        #[arg(long = "meta", value_parser = parse_key_change)]
-        meta: Vec<(String, Option<String>)>,
+        /// removes one. `@file` reads them from a file, one a line (blank
+        /// lines and those starting with `#` are skipped). Repeatable; kept
+        /// as for `--label`.
+        #[arg(long = "meta", value_name = "KEY=VALUE|@FILE", value_parser = parse_meta)]
+        meta: Vec<KeyChanges>,
         /// Fixed `127.0.0.1` port subscribers open this service's proxy on
         /// (random when unset).
         #[arg(long)]
@@ -657,7 +659,11 @@ async fn main() -> Result<()> {
                     Ok(())
                 })
             } else {
-                Config::check(&cli.config).map(|_| ())
+                Config::check(&cli.config).map(|cfg| {
+                    for warning in cfg.dynamic_config.warnings() {
+                        eprintln!("warning: {warning}");
+                    }
+                })
             };
             match result {
                 Ok(()) if local => {
@@ -773,7 +779,7 @@ async fn main() -> Result<()> {
                 request_timeout_ms,
                 health_path,
                 labels: labels.into_iter().collect(),
-                meta: meta.into_iter().collect(),
+                meta: meta.into_iter().flat_map(|changes| changes.0).collect(),
                 local_port,
             };
             if let Some(target) = change_target(remote, &cli.config, cli.cert_dir.as_deref()).await? {
@@ -2612,6 +2618,29 @@ fn parse_key_change(arg: &str) -> std::result::Result<(String, Option<String>), 
     }
 }
 
+/// What one `--meta` changes: a single key, or all those in a file.
+#[derive(Debug, Clone, PartialEq)]
+struct KeyChanges(Vec<(String, Option<String>)>);
+
+/// Parse `--meta`: a key change (see [`parse_key_change`]) or `@file`, with
+/// one a line. Values with backquotes, as Traefik's rules have, are hard to
+/// get past a shell.
+fn parse_meta(arg: &str) -> std::result::Result<KeyChanges, String> {
+    let Some(path) = arg.strip_prefix('@') else {
+        return parse_key_change(arg).map(|change| KeyChanges(vec![change]));
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let mut changes = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        changes.push(parse_key_change(line).map_err(|e| format!("{path}, line {}: {e}", index + 1))?);
+    }
+    Ok(KeyChanges(changes))
+}
+
 fn parse_key_value(arg: &str) -> std::result::Result<(String, String), String> {
     match arg.split_once('=') {
         Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
@@ -3821,6 +3850,41 @@ mod tests {
         assert_eq!(parse_key_change("track-").unwrap(), ("track".into(), None));
         assert_eq!(parse_key_change("track=v-").unwrap(), ("track".into(), Some("v-".into())));
         assert!(parse_key_change("-").is_err() && parse_key_change("novalue").is_err());
+    }
+    /// `--meta @file` is each of its lines as a `--meta`, quoting and all.
+    #[test]
+    fn meta_is_read_from_a_file() {
+        let path = std::env::temp_dir().join(format!("stouter_meta_{}_{}", std::process::id(), rand::random::<u64>()));
+        let arg = format!("@{}", path.display());
+        let parse = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            parse_meta(&arg)
+        };
+
+        let rule = "Host(`a.example.com`) && PathPrefix(`/v1`)";
+        let changes = parse(&format!("# api\r\n\n  traefik.http.routers.api.rule={rule}  \nowner=a#b=c\ntraefik.scheme-\n")).unwrap();
+        let of = |k: &str, v: Option<&str>| (k.to_string(), v.map(str::to_string));
+        assert_eq!(
+            changes.0,
+            [of("traefik.http.routers.api.rule", Some(rule)), of("owner", Some("a#b=c")), of("traefik.scheme", None)]
+        );
+        assert!(parse("").unwrap().0.is_empty());
+        let err = parse("a=1\n\nnonsense\n").unwrap_err();
+        assert!(err.contains("line 3") && err.contains("nonsense"), "{err}");
+
+        // Beside others, on the command line: the last of a key wins.
+        std::fs::write(&path, "a=file\nb=file\n").unwrap();
+        let cli = Cli::try_parse_from([
+            "stouter", "service", "add", "--group", "g", "--name", "api", "--port", "1", "--meta", "a=1", "--meta", &arg, "--meta", "b=2",
+        ])
+        .unwrap();
+        let Some(Commands::Service { action: ServiceAction::Add { meta, .. } }) = cli.command else { panic!("not service add") };
+        let meta: std::collections::BTreeMap<_, _> = meta.into_iter().flat_map(|changes| changes.0).collect();
+        assert_eq!(meta, [of("a", Some("file")), of("b", Some("2"))].into_iter().collect());
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(parse_meta(&arg).unwrap_err().contains("read "));
+        assert_eq!(parse_meta("a=@b").unwrap().0, [of("a", Some("@b"))]);
     }
     #[test]
     fn parse_key_value_requires_key() {
