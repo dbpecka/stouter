@@ -2640,8 +2640,13 @@ fn parse_meta(arg: &str) -> std::result::Result<KeyChanges, String> {
         }
         let (key, value) = parse_key_change(line).map_err(|e| format!("{path}, line {}: {e}", index + 1))?;
         // `key = value` means `key=value`: a key ending in a space would be
-        // another key, that nothing reads.
-        changes.push((key.trim_end().to_string(), value.map(|value| value.trim_start().to_string())));
+        // another key, that nothing reads. So would one copied with what
+        // Docker Compose has around it: `- "traefik.enable=false"`.
+        let key = key.trim_end();
+        if key.starts_with('-') || key.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+            return Err(format!("{path}, line {}: '{key}' can't be a key: write key=value, without quotes or a leading '-'", index + 1));
+        }
+        changes.push((key.to_string(), value.map(|value| value.trim_start().to_string())));
     }
     Ok(KeyChanges(changes))
 }
@@ -3876,6 +3881,10 @@ mod tests {
         assert!(parse("").unwrap().0.is_empty());
         let spaced = parse("\u{feff}traefik.enable = false\nnote = a = b\nold -\n").unwrap();
         assert_eq!(spaced.0, [of("traefik.enable", Some("false")), of("note", Some("a = b")), of("old", None)]);
+        for pasted in ["- traefik.enable=false", "\"traefik.enable=false\"", "-traefik.enable=false", "- 'a=b'", "a b=c"] {
+            let err = parse(&format!("a=1\n{pasted}\n")).unwrap_err();
+            assert!(err.contains("line 2") && err.contains("can't be a key"), "{err}");
+        }
         let err = parse("a=1\n\nnonsense\n").unwrap_err();
         assert!(err.contains("line 3") && err.contains("nonsense"), "{err}");
 
