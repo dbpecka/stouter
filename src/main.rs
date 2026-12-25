@@ -2631,12 +2631,17 @@ fn parse_meta(arg: &str) -> std::result::Result<KeyChanges, String> {
     };
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     let mut changes = Vec::new();
-    for (index, line) in text.lines().enumerate() {
+    // Some editors put a byte-order mark first, which would become part of
+    // the first key.
+    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        changes.push(parse_key_change(line).map_err(|e| format!("{path}, line {}: {e}", index + 1))?);
+        let (key, value) = parse_key_change(line).map_err(|e| format!("{path}, line {}: {e}", index + 1))?;
+        // `key = value` means `key=value`: a key ending in a space would be
+        // another key, that nothing reads.
+        changes.push((key.trim_end().to_string(), value.map(|value| value.trim_start().to_string())));
     }
     Ok(KeyChanges(changes))
 }
@@ -3869,6 +3874,8 @@ mod tests {
             [of("traefik.http.routers.api.rule", Some(rule)), of("owner", Some("a#b=c")), of("traefik.scheme", None)]
         );
         assert!(parse("").unwrap().0.is_empty());
+        let spaced = parse("\u{feff}traefik.enable = false\nnote = a = b\nold -\n").unwrap();
+        assert_eq!(spaced.0, [of("traefik.enable", Some("false")), of("note", Some("a = b")), of("old", None)]);
         let err = parse("a=1\n\nnonsense\n").unwrap_err();
         assert!(err.contains("line 3") && err.contains("nonsense"), "{err}");
 
